@@ -23,8 +23,22 @@ def list_assets(
 
 @router.get("/{asset_id}", response_model=AssetDetail)
 def get_asset(asset_id: str):
+    """QIS dock-level Asset 360.
+
+    §18 requires Asset 360 to change shape by asset type, and each type's
+    detail lives on its own router (/vehicles/{id}, /batteries/{id},
+    /stations/{id}) because each returns a genuinely different payload. A
+    2W EV id reaching this route therefore gets a 404 that NAMES the right
+    endpoint rather than a bare "not found" - §17's risk table mixes asset
+    types in one list, so a client following a row from it can land here by
+    accident, and a silent 404 would look like missing data."""
     detail = repository.get_asset_detail(asset_id)
     if detail is None:
+        if repository.resolve_vehicle_id(asset_id) is not None:
+            raise HTTPException(
+                status_code=404,
+                detail=f"{asset_id} is a 2W EV, not a QIS dock - use GET /vehicles/{asset_id}",
+            )
         raise HTTPException(status_code=404, detail=f"Asset not found: {asset_id}")
     return detail
 

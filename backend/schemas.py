@@ -550,14 +550,17 @@ class DashboardCommandCenter(BaseModel):
     individual endpoints below it, not a separate computation - see
     get_dashboard_command_center() in backend/repository.py."""
 
+    asset_counts: "AssetTypeCounts"
     stations: StationsSummary
     chargers: ChargersSummary
     batteries: BatteryFleetSummary
+    vehicles: "VehicleFleetSummary"
     asset_health_distribution: AssetHealthDistribution
     ai_risk_summary: AIRiskSummary
     battery_health_trend: list[BatteryHealthTrendPoint]
     top_critical_alerts: list[FleetAlert]
     top_at_risk_batteries: list[BatterySummary]
+    top_at_risk_vehicles: list["VehicleSummary"]
     top_failure_reasons: list[FailureReason]
 
 
@@ -702,3 +705,166 @@ class StationBattery(BaseModel):
     risk_category: str | None = None
     priority: str | None = None
     last_seen: str | None = None
+
+# ---------------------------------------------------------------------------
+# 2W EV (Phase 1 addendum)
+# ---------------------------------------------------------------------------
+
+
+class VehicleSummary(BaseModel):
+    """One row of a 2W EV list or of §17's cross-asset risk table.
+
+    Carries the common asset model's registry block (so a vehicle row and a
+    QIS row line up in one table) plus the derived scores. `scenario_id` is
+    §7-§10's own EV-01..EV-04 label, so a dashboard can name the scenario
+    rather than describe it, and `confidence`/`confidence_band` are §13's
+    required risk output."""
+
+    asset_id: str
+    asset_type: str | None = None
+    asset_sub_type: str | None = None
+    manufacturer: str | None = None
+    model: str | None = None
+    registration_number: str | None = None
+    location: str | None = None
+    latitude: float | None = None
+    longitude: float | None = None
+    home_station_id: str | None = None
+    status: str | None = None
+    operational_status: str | None = None
+    last_seen: str | None = None
+    health_score: float | None = None
+    health_classification: str | None = None
+    anomaly_score: float | None = None
+    anomaly_severity: str | None = None
+    risk_score: float | None = None
+    risk_category: str | None = None
+    priority: str | None = None
+    likely_issue: str | None = None
+    likely_issue_code: str | None = None
+    scenario_id: str | None = None
+    confidence: float | None = None
+    confidence_band: str | None = None
+    prediction_window: str | None = None
+    scored_at: str | None = None
+
+
+class VehicleDimensionScores(BaseModel):
+    """§11's six health dimensions."""
+
+    battery: float | None = None
+    motor: float | None = None
+    energy_efficiency: float | None = None
+    vehicle_performance: float | None = None
+    connectivity: float | None = None
+    operational: float | None = None
+
+
+class VehicleTelemetrySnapshot(BaseModel):
+    """§18's live Asset 360 panel values - the most recent raw reading."""
+
+    timestamp: str | None = None
+    vehicle_status: str | None = None
+    battery_soc: float | None = None
+    battery_voltage: float | None = None
+    battery_current: float | None = None
+    battery_temperature: float | None = None
+    motor_temperature: float | None = None
+    motor_current: float | None = None
+    motor_rpm: float | None = None
+    vehicle_speed: float | None = None
+    vehicle_odometer: float | None = None
+    charging_status: str | None = None
+    energy_consumption: float | None = None
+    range_estimate: float | None = None
+    gps_latitude: float | None = None
+    gps_longitude: float | None = None
+    connectivity_status: str | None = None
+    error_code: str | None = None
+
+
+class VehicleDetail(VehicleSummary):
+    """§18/§19's 2W EV Asset 360.
+
+    `telemetry_profile` names the panels this asset type expects, so §18's
+    "Asset 360 must dynamically change based on asset type" is answered by
+    data rather than by a hardcoded per-type template in the client."""
+
+    dimension_scores: VehicleDimensionScores | None = None
+    detected_signals: list[str] = []
+    sla: str | None = None
+    business_impact: str | None = None
+    recommended_action: str | None = None
+    suggested_checks: list[str] = []
+    risk_note: str | None = None
+    latest_telemetry: VehicleTelemetrySnapshot | None = None
+    telemetry_profile: list[str] = []
+
+
+class VehicleTelemetryPoint(BaseModel):
+    """One day of §19's trend charts, from the same daily aggregates the
+    engines scored."""
+
+    date: str | None = None
+    battery_temperature_mean: float | None = None
+    battery_temperature_max: float | None = None
+    battery_soc_mean: float | None = None
+    motor_temperature_mean: float | None = None
+    motor_current_mean: float | None = None
+    energy_consumption_total: float | None = None
+    energy_per_km: float | None = None
+    range_full_estimate: float | None = None
+    distance_km: float | None = None
+    vehicle_speed_mean: float | None = None
+    connectivity_uptime: float | None = None
+    reading_count: float | None = None
+    error_count: float | None = None
+
+
+class VehicleFleetSummary(BaseModel):
+    total: int
+    healthy: int
+    watch: int
+    at_risk: int
+    critical: int
+    offline: int
+    high_risk_count: int
+    predicted_failure_count: int
+    average_health_score: float | None = None
+    as_of: str | None = None
+
+
+class VehicleClassProfile(BaseModel):
+    """One configured vehicle class from config/asset_models.json (§11/§23).
+    `active` false means the platform defines the class but this deployment
+    does not score it - §25 keeps Phase 1 to 2W."""
+
+    model_id: str
+    label: str
+    asset_type: str | None = None
+    asset_sub_type: str | None = None
+    active: bool
+    wheel_count: int
+    battery_packs: int
+    nominal: dict[str, float] = {}
+    health_weights: dict[str, float] | None = None
+    asset_count: int = 0
+
+
+class VehicleLinkage(BaseModel):
+    """§6 "Location / station proximity" - where the vehicle is based and how
+    that station is itself doing."""
+
+    asset_id: str
+    home_station_id: str | None = None
+    location: str | None = None
+    latitude: float | None = None
+    longitude: float | None = None
+    home_station: dict[str, Any] | None = None
+
+
+class AssetTypeCounts(BaseModel):
+    """§16's Command Center header - TOTAL ASSETS plus the per-family split."""
+
+    total: int
+    by_asset_type: dict[str, int]

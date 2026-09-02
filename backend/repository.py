@@ -13,12 +13,14 @@ demo reset starts rewriting these files under a running server.
 from __future__ import annotations
 
 import math
+import re
 from collections import Counter
 from datetime import date, datetime
 
 import pandas as pd
 
-from ai.asset_model import ASSET_TYPE_QIS, COMMON_ASSET_COLUMNS
+from ai.asset_config import asset_models
+from ai.asset_model import ASSET_TYPE_2W_EV, ASSET_TYPE_QIS, COMMON_ASSET_COLUMNS
 from ai.datastore import load_processed_table
 from ai.engines.battery_health import compute_battery_health_scores
 from ai.engines.field_actions import create_field_action, list_field_actions
@@ -1125,7 +1127,12 @@ def _current_scored_at() -> str | None:
     so share one timestamp; taking the max is just a defensive fallback for
     the case where only some of the three have been (re)scored."""
     candidates = []
-    for table in ("asset_predictive_risk", "battery_predictive_risk", "station_predictive_risk"):
+    for table in (
+        "asset_predictive_risk",
+        "battery_predictive_risk",
+        "station_predictive_risk",
+        "vehicle_predictive_risk",
+    ):
         df = _safe_load(table)
         if not df.empty and "scored_at" in df.columns and df["scored_at"].notna().any():
             candidates.append(df["scored_at"].max())
@@ -1614,6 +1621,11 @@ def get_fleet_health_distribution() -> dict:
         "battery": get_battery_health_distribution(),
         "charger": get_charger_health_distribution(),
         "station": get_station_health_distribution(),
+        # 2W EV joins the pooled total rather than sitting beside it: §16's
+        # Command Center shows one HEALTHY/AT RISK/CRITICAL split over all
+        # 300 assets, with the per-type breakdown underneath. A dataset with
+        # no vehicles contributes a zero-total entry, which is harmless.
+        "vehicle": get_vehicle_health_distribution(),
     }
 
     total = sum(v["total"] for v in pooled_by_type.values())
@@ -1647,6 +1659,7 @@ def get_fleet_risk_summary() -> dict:
         "battery": _battery_risk_counts(),
         "charger": _charger_risk_counts(),
         "station": _station_risk_counts(),
+        "vehicle": _vehicle_risk_counts(),
     }
 
     total = sum(v["total"] for v in pooled_by_type.values())
@@ -1672,6 +1685,11 @@ def get_fleet_risk_summary() -> dict:
 
 
 RISK_CATEGORY_ORDER = {"LOW": 0, "MODERATE": 1, "HIGH": 2, "CRITICAL": 3}
+
+# Every label get_predictive_warnings() can emit. "2W_EV" is the asset FAMILY
+# (§4/§15's filter value); the other four are the scored entities within the
+# QIS family, which predate the family/sub-type split and keep their names.
+PREDICTIVE_WARNING_ASSET_TYPES = ("STATION", "DOCK", "CHARGER", "BATTERY", "2W_EV")
 
 
 def get_predictive_warnings(asset_type: str | None = None, min_category: str | None = None) -> list[dict]:
@@ -1747,10 +1765,33 @@ def get_predictive_warnings(asset_type: str | None = None, min_category: str | N
                 }
             )
 
+    vehicle_risk = _safe_load("vehicle_predictive_risk")
+    if not vehicle_risk.empty:
+        registry = _vehicle_registry()
+        location_by_vehicle = (
+            registry.set_index("asset_id")["location"].to_dict() if not registry.empty else {}
+        )
+        for _, row in vehicle_risk.iterrows():
+            warnings.append(
+                {
+                    "asset_type": "2W_EV",
+                    "asset_id": row["asset_id"],
+                    "location": location_by_vehicle.get(row["asset_id"]),
+                    "risk_score": _sanitize(row["risk_score"]),
+                    "risk_category": row["risk_category"],
+                    "priority": row["priority"],
+                    "likely_issue": row.get("likely_issue"),
+                    "prediction_window": row.get("prediction_window"),
+                    "scored_at": _sanitize(row.get("scored_at")),
+                }
+            )
+
     if asset_type:
         asset_type = asset_type.upper()
-        if asset_type not in ("STATION", "DOCK", "CHARGER", "BATTERY"):
-            raise ValueError(f"Invalid asset_type: {asset_type}")
+        if asset_type not in PREDICTIVE_WARNING_ASSET_TYPES:
+            raise ValueError(
+                f"Invalid asset_type: {asset_type}. Choose one of {sorted(PREDICTIVE_WARNING_ASSET_TYPES)}."
+            )
         warnings = [w for w in warnings if w["asset_type"] == asset_type]
 
     if min_category:
@@ -1771,14 +1812,17 @@ def get_dashboard_command_center() -> dict:
     Batteries, Alerts); this exists purely to avoid the dashboard's first
     paint firing 7 separate requests."""
     return {
+        "asset_counts": get_asset_type_counts(),
         "stations": get_stations_summary(),
         "chargers": get_chargers_summary(),
         "batteries": get_battery_fleet_summary(),
+        "vehicles": get_vehicle_fleet_summary(),
         "asset_health_distribution": get_fleet_health_distribution(),
         "ai_risk_summary": get_fleet_risk_summary(),
         "battery_health_trend": get_battery_health_trend(),
         "top_critical_alerts": get_fleet_alerts(limit=5),
         "top_at_risk_batteries": get_battery_risk_list(sort_by="risk", order="desc")[:5],
+        "top_at_risk_vehicles": get_vehicle_risk_list(sort_by="risk", order="desc", limit=5),
         "top_failure_reasons": get_top_failure_reasons(limit=5),
     }
 
@@ -2172,3 +2216,423 @@ def get_station_batteries(station_id: str) -> list[dict]:
     ]
     cols = [c for c in cols if c in subset.columns]
     return _records(subset[cols].rename(columns={"timestamp": "last_seen"}))
+
+
+# ===========================================================================
+# 2W EV vehicle scoring (ai/engines/vehicle_*.py) - Phase 1 addendum.
+#
+# Registry-driven like the charger section above, not score-driven: every
+# function starts from asset_master's 2W_EV rows and LEFT-joins the score
+# tables. A vehicle whose telematics unit has failed produces no telemetry,
+# so it has no baseline and cannot be scored - but that is precisely the
+# condition §10 exists to surface, and starting from the score table would
+# silently drop exactly the vehicles most in need of attention.
+# ===========================================================================
+
+VEHICLE_SUMMARY_COLUMNS = [
+    "asset_id",
+    "asset_type",
+    "asset_sub_type",
+    "manufacturer",
+    "model",
+    "registration_number",
+    "location",
+    "latitude",
+    "longitude",
+    "home_station_id",
+    "status",
+    "operational_status",
+    "last_seen",
+    "health_score",
+    "health_classification",
+    "anomaly_score",
+    "anomaly_severity",
+    "risk_score",
+    "risk_category",
+    "priority",
+    "likely_issue",
+    "likely_issue_code",
+    "scenario_id",
+    "confidence",
+    "confidence_band",
+    "prediction_window",
+    "scored_at",
+]
+
+# A vehicle silent for longer than this counts as offline for the fleet
+# distribution. Deliberately longer than BATTERY_STALE_DAYS: a battery sits on
+# a dock and is expected to report continuously, whereas a vehicle can be
+# parked overnight or out of coverage for a shift without anything being wrong.
+VEHICLE_STALE_DAYS = 2
+
+
+def _vehicle_registry() -> pd.DataFrame:
+    master = _safe_load("asset_master")
+    if master.empty or "asset_type" not in master.columns:
+        return pd.DataFrame()
+    return master[master["asset_type"] == ASSET_TYPE_2W_EV].copy()
+
+
+def resolve_vehicle_id(asset_id: str) -> str | None:
+    """Accepts the canonical id and the short form the addendum also uses.
+
+    §4 writes vehicle ids as "EV-2W-1028" while §17, §19, §20 and §21 all
+    write the same vehicle as "EV-1028". Both are resolved here rather than
+    at each call site, so a Copilot question quoting §20's short form finds
+    the same vehicle the dashboard opened from §4's long form."""
+    registry = _vehicle_registry()
+    if registry.empty:
+        return None
+    known = set(registry["asset_id"])
+    if asset_id in known:
+        return asset_id
+    # "EV-1028" -> "EV-2W-1028": insert the sub-type segment the short form omits.
+    match = re.fullmatch(r"(?i)EV-(\d+)", asset_id.strip())
+    if match:
+        for candidate in (f"EV-2W-{match.group(1)}",):
+            if candidate in known:
+                return candidate
+    upper = asset_id.strip().upper()
+    return upper if upper in known else None
+
+
+def get_vehicle_overview() -> pd.DataFrame:
+    registry = _vehicle_registry()
+    if registry.empty:
+        return pd.DataFrame(columns=VEHICLE_SUMMARY_COLUMNS)
+
+    keep = [c for c in VEHICLE_SUMMARY_COLUMNS if c in registry.columns]
+    df = registry[keep].copy()
+
+    health = _safe_load("vehicle_health_scores")
+    if not health.empty:
+        df = df.merge(
+            health[["asset_id", "health_score", "classification"]].rename(
+                columns={"classification": "health_classification"}
+            ),
+            on="asset_id",
+            how="left",
+        )
+
+    anomaly = _safe_load("vehicle_anomaly_scores")
+    if not anomaly.empty:
+        df = df.merge(
+            anomaly[["asset_id", "anomaly_score", "severity"]].rename(columns={"severity": "anomaly_severity"}),
+            on="asset_id",
+            how="left",
+        )
+
+    risk = _safe_load("vehicle_predictive_risk")
+    if not risk.empty:
+        risk_cols = [
+            "asset_id", "risk_score", "risk_category", "priority", "likely_issue", "likely_issue_code",
+            "scenario_id", "confidence", "confidence_band", "prediction_window", "scored_at",
+        ]
+        df = df.merge(risk[[c for c in risk_cols if c in risk.columns]], on="asset_id", how="left")
+
+    return df
+
+
+def list_vehicles(
+    classification: str | None = None,
+    risk_category: str | None = None,
+    vehicle_class: str | None = None,
+    location: str | None = None,
+    priority: str | None = None,
+    issue_code: str | None = None,
+    status: str | None = None,
+) -> list[dict]:
+    """§15's filter set at vehicle granularity - Location, Health, Risk,
+    Priority, Issue Type and Status, plus the vehicle class itself."""
+    df = get_vehicle_overview()
+    if df.empty:
+        return []
+
+    filters = [
+        ("health_classification", classification, True),
+        ("risk_category", risk_category, True),
+        ("asset_sub_type", vehicle_class, True),
+        ("priority", priority, True),
+        ("likely_issue_code", issue_code, False),
+        ("status", status, True),
+    ]
+    for column, value, uppercase in filters:
+        if value and column in df.columns:
+            df = df[df[column] == (value.upper() if uppercase else value)]
+
+    # Location is a substring match, not equality: the stored value is
+    # "City, State" and a Command Center filter offers the city alone.
+    if location and "location" in df.columns:
+        df = df[df["location"].fillna("").str.contains(location, case=False, na=False)]
+
+    cols = [c for c in VEHICLE_SUMMARY_COLUMNS if c in df.columns]
+    return _records(df[cols])
+
+
+def get_vehicle_risk_list(sort_by: str = "risk", order: str = "desc", limit: int | None = None) -> list[dict]:
+    rows = list_vehicles()
+    if not rows:
+        return []
+    reverse = order == "desc"
+    if sort_by == "priority":
+        rows.sort(key=lambda r: (r.get("priority") or "P9", -(r.get("risk_score") or 0)), reverse=reverse)
+    elif sort_by == "impact":
+        rows.sort(key=lambda r: IMPACT_ORDER.get(r.get("business_impact"), 99), reverse=reverse)
+    else:
+        rows.sort(key=lambda r: (r.get("risk_score") is not None, r.get("risk_score") or 0), reverse=reverse)
+    return rows[:limit] if limit else rows
+
+
+def get_vehicle_detail(asset_id: str) -> dict | None:
+    """§18/§19's 2W EV Asset 360 - registry + health dimensions + risk +
+    recommendation + the latest telemetry snapshot.
+
+    `telemetry_profile` names the panels this asset type expects a UI to
+    render. §18 requires Asset 360 to "dynamically change based on asset
+    type"; having the API state which panels apply means a dashboard switches
+    on data rather than on a hardcoded per-type template."""
+    resolved = resolve_vehicle_id(asset_id)
+    if resolved is None:
+        return None
+    overview = get_vehicle_overview()
+    row = overview[overview["asset_id"] == resolved]
+    if row.empty:
+        return None
+
+    cols = [c for c in VEHICLE_SUMMARY_COLUMNS if c in overview.columns]
+    detail = _records(row[cols])[0]
+
+    health = _safe_load("vehicle_health_scores")
+    h = health[health["asset_id"] == resolved] if not health.empty else health
+    if not h.empty:
+        hrow = h.iloc[0]
+        detail["dimension_scores"] = {
+            dimension: _sanitize(hrow.get(f"{dimension}_score"))
+            for dimension in ("battery", "motor", "energy_efficiency", "vehicle_performance", "connectivity", "operational")
+        }
+    else:
+        detail["dimension_scores"] = None
+
+    anomaly = _safe_load("vehicle_anomaly_scores")
+    a = anomaly[anomaly["asset_id"] == resolved] if not anomaly.empty else anomaly
+    detail["detected_signals"] = _split_semicolon(a.iloc[0]["detected_signals"]) if not a.empty else []
+
+    risk = _safe_load("vehicle_predictive_risk")
+    r = risk[risk["asset_id"] == resolved] if not risk.empty else risk
+    detail["risk_note"] = _sanitize(r.iloc[0]["risk_note"]) if not r.empty else None
+
+    recs = _safe_load("vehicle_recommendations")
+    rec = recs[recs["asset_id"] == resolved] if not recs.empty else recs
+    if not rec.empty:
+        rrow = rec.iloc[0]
+        detail["sla"] = rrow.get("sla")
+        detail["business_impact"] = rrow.get("business_impact")
+        detail["recommended_action"] = rrow.get("recommended_action")
+        detail["suggested_checks"] = _split_semicolon(rrow.get("suggested_checks"))
+    else:
+        detail["sla"] = None
+        detail["business_impact"] = None
+        detail["recommended_action"] = None
+        detail["suggested_checks"] = []
+
+    detail["latest_telemetry"] = _latest_vehicle_reading(resolved)
+    detail["telemetry_profile"] = [
+        "vehicle_status", "battery_soc", "battery_temperature", "motor_temperature",
+        "energy_consumption", "range_estimate", "vehicle_speed", "vehicle_odometer",
+        "connectivity_status", "gps", "error_code", "health", "risk",
+    ]
+    return detail
+
+
+def _latest_vehicle_reading(asset_id: str) -> dict | None:
+    """§18's live panel values - the most recent raw telemetry row."""
+    telemetry = _safe_load("vehicle_telemetry")
+    if telemetry.empty:
+        return None
+    subset = telemetry[telemetry["asset_id"] == asset_id]
+    if subset.empty:
+        return None
+    row = subset.loc[subset["timestamp"].idxmax()]
+    fields = [
+        "timestamp", "vehicle_status", "battery_soc", "battery_voltage", "battery_current",
+        "battery_temperature", "motor_temperature", "motor_current", "motor_rpm",
+        "vehicle_speed", "vehicle_odometer", "charging_status", "energy_consumption",
+        "range_estimate", "gps_latitude", "gps_longitude", "connectivity_status", "error_code",
+    ]
+    return {f: _sanitize(row.get(f)) for f in fields if f in subset.columns}
+
+
+def get_vehicle_telemetry(asset_id: str, days: int = 30) -> list[dict]:
+    """§19's trend charts. Served from vehicle_daily_features rather than raw
+    telemetry: the daily aggregates are what the engines actually scored, so a
+    chart drawn from them matches the health score sitting next to it."""
+    resolved = resolve_vehicle_id(asset_id)
+    if resolved is None:
+        return []
+    daily = _safe_load("vehicle_daily_features")
+    if daily.empty:
+        return []
+    subset = daily[daily["asset_id"] == resolved].sort_values("date")
+    if days:
+        subset = subset.tail(days)
+    cols = [
+        "date", "battery_temperature_mean", "battery_temperature_max", "battery_soc_mean",
+        "motor_temperature_mean", "motor_current_mean", "energy_consumption_total",
+        "energy_per_km", "range_full_estimate", "distance_km", "vehicle_speed_mean",
+        "connectivity_uptime", "reading_count", "error_count",
+    ]
+    cols = [c for c in cols if c in subset.columns]
+    return _records(subset[cols])
+
+
+def get_vehicle_linkage(asset_id: str) -> dict | None:
+    """§6's "station proximity" - the vehicle's home depot and that station's
+    own current score.
+
+    Included because it changes the operational call: a vehicle degrading
+    while based at a station that is ALSO degrading is a different
+    conversation from one degrading at a healthy station. Same reasoning as
+    get_battery_linkage()'s inclusion of the charger's health."""
+    resolved = resolve_vehicle_id(asset_id)
+    if resolved is None:
+        return None
+    registry = _vehicle_registry()
+    row = registry[registry["asset_id"] == resolved]
+    if row.empty:
+        return None
+    station_id = row.iloc[0].get("home_station_id")
+
+    station = None
+    if station_id and pd.notna(station_id):
+        scores = get_station_scores_overview()
+        match = scores[scores["station_id"] == station_id] if not scores.empty else scores
+        station = _records(match)[0] if not match.empty else {"station_id": station_id}
+
+    return {
+        "asset_id": resolved,
+        "home_station_id": _sanitize(station_id),
+        "location": _sanitize(row.iloc[0].get("location")),
+        "latitude": _sanitize(row.iloc[0].get("latitude")),
+        "longitude": _sanitize(row.iloc[0].get("longitude")),
+        "home_station": station,
+    }
+
+
+def get_offline_vehicle_count(stale_days: int = VEHICLE_STALE_DAYS) -> int:
+    """Vehicles whose most recent reading is older than `stale_days`."""
+    registry = _vehicle_registry()
+    if registry.empty or "last_seen" not in registry.columns:
+        return 0
+    last_seen = pd.to_datetime(registry["last_seen"], errors="coerce")
+    if last_seen.notna().sum() == 0:
+        return len(registry)
+    cutoff = last_seen.max() - pd.Timedelta(days=stale_days)
+    return int((last_seen.isna() | (last_seen < cutoff)).sum())
+
+
+def get_vehicle_fleet_summary() -> dict:
+    overview = get_vehicle_overview()
+    total = len(overview)
+    if total == 0:
+        return {
+            "total": 0, "healthy": 0, "watch": 0, "at_risk": 0, "critical": 0, "offline": 0,
+            "high_risk_count": 0, "predicted_failure_count": 0, "average_health_score": None,
+            "as_of": None,
+        }
+
+    classification = overview.get("health_classification", pd.Series(dtype=object))
+    risk_category = overview.get("risk_category", pd.Series(dtype=object))
+    return {
+        "total": total,
+        "healthy": int((classification == "HEALTHY").sum()),
+        "watch": int((classification == "WATCH").sum()),
+        "at_risk": int((classification == "AT_RISK").sum()),
+        "critical": int((classification == "CRITICAL").sum()),
+        "offline": get_offline_vehicle_count(),
+        "high_risk_count": int(risk_category.isin(["HIGH", "CRITICAL"]).sum()),
+        "predicted_failure_count": int((risk_category == "CRITICAL").sum()),
+        "average_health_score": _sanitize(
+            round(float(overview["health_score"].mean()), 1)
+        ) if "health_score" in overview.columns and overview["health_score"].notna().any() else None,
+        "as_of": _sanitize(overview["scored_at"].max()) if "scored_at" in overview.columns else None,
+    }
+
+
+def get_vehicle_health_distribution() -> dict:
+    """Vehicle slice of the pooled 'Asset Health Distribution' donut - same
+    3-bucket collapse every other asset type uses (see
+    get_battery_health_distribution())."""
+    fleet = get_vehicle_fleet_summary()
+    total = fleet["total"]
+    return {
+        "total": total,
+        "healthy": _distribution_bucket(fleet["healthy"], total),
+        "warning": _distribution_bucket(fleet["watch"] + fleet["at_risk"], total),
+        "critical": _distribution_bucket(fleet["critical"], total),
+        "offline": _distribution_bucket(fleet["offline"], total),
+    }
+
+
+def _vehicle_risk_counts() -> dict:
+    """Vehicle slice of get_fleet_risk_summary(). maintenance_due is the same
+    WATCH-based approximation every other asset type uses - see
+    MAINTENANCE_DUE_NOTE."""
+    fleet = get_vehicle_fleet_summary()
+    total = fleet["total"]
+    return {
+        "total": total,
+        "high_risk_assets": _distribution_bucket(fleet["high_risk_count"], total),
+        "maintenance_due": _distribution_bucket(fleet["watch"], total),
+        "predicted_failures": _distribution_bucket(fleet["predicted_failure_count"], total),
+    }
+
+
+def list_vehicle_classes() -> list[dict]:
+    """§15's asset-type filter options and §23's extensibility claim, served
+    from config/asset_models.json rather than a hardcoded list - which is what
+    makes "adding a 3W is a config block, not a code change" checkable rather
+    than asserted. Inactive classes are included with active=false so a UI can
+    show what the platform supports versus what this deployment scores."""
+    counts = (
+        get_vehicle_overview()["asset_sub_type"].value_counts().to_dict()
+        if not get_vehicle_overview().empty
+        else {}
+    )
+    classes = []
+    for model in asset_models().values():
+        if not model.is_vehicle:
+            continue
+        classes.append(
+            {
+                "model_id": model.model_id,
+                "label": model.label,
+                "asset_type": model.asset_type,
+                "asset_sub_type": model.asset_sub_type,
+                "active": model.active,
+                "wheel_count": model.vehicle.wheel_count,
+                "battery_packs": model.vehicle.battery_packs,
+                "nominal": model.vehicle.nominal,
+                "health_weights": model.health_weights,
+                "asset_count": int(counts.get(model.asset_sub_type, 0)),
+            }
+        )
+    return classes
+
+
+def get_asset_type_counts() -> dict:
+    """§16's Command Center header - TOTAL ASSETS with the per-type split.
+
+    Counts the two ASSET FAMILIES a Command Center filter offers (§15: QIS /
+    2W EV), taken from asset_master. Deliberately not the same denominator as
+    get_fleet_health_distribution()'s pooled total, which counts scored
+    entities (chargers, batteries, stations, vehicles) - a QIS station's
+    chargers and batteries are assets to the health engine but are not what
+    §16 means by "QIS 100"."""
+    master = _safe_load("asset_master")
+    if master.empty or "asset_type" not in master.columns:
+        return {"total": 0, "by_asset_type": {}}
+    counts = master["asset_type"].value_counts().to_dict()
+    return {
+        "total": int(len(master)),
+        "by_asset_type": {str(k): int(v) for k, v in counts.items()},
+    }

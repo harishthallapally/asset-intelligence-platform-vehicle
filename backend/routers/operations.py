@@ -32,7 +32,7 @@ def operations_summary():
 @router.get("/health-distribution", response_model=AssetHealthDistribution)
 def health_distribution():
     """'Asset Health Distribution' donut, pooled across every asset class in
-    the sample data - batteries, chargers/docks, and stations - not
+    the sample data - batteries, chargers/docks, stations and 2W EVs - not
     batteries alone. `by_asset_type` carries the per-class breakdown behind
     the pooled total - see get_fleet_health_distribution() in
     backend/repository.py."""
@@ -42,8 +42,8 @@ def health_distribution():
 @router.get("/risk-summary", response_model=AIRiskSummary)
 def risk_summary():
     """'AI Risk Summary (Next 24 Hrs)' tile, pooled across every asset class
-    in the sample data - batteries, chargers/docks, and stations - not
-    batteries alone. `maintenance_due` is an approximation - see its `note`.
+    in the sample data - batteries, chargers/docks, stations and 2W EVs -
+    not batteries alone. `maintenance_due` is an approximation - see its `note`.
     `by_asset_type` carries the per-class breakdown behind the pooled total
     - see get_fleet_risk_summary() in backend/repository.py."""
     return repository.get_fleet_risk_summary()
@@ -51,11 +51,12 @@ def risk_summary():
 
 @router.get("/predictive-warnings", response_model=list[PredictiveWarning])
 def predictive_warnings(
-    asset_type: str | None = Query(None, description="Filter: STATION | DOCK | CHARGER | BATTERY"),
+    asset_type: str | None = Query(None, description="Filter: STATION | DOCK | CHARGER | BATTERY | 2W_EV"),
     min_category: str | None = Query(None, description="Minimum risk_category: LOW | MODERATE | HIGH | CRITICAL"),
 ):
-    """Predictive Warnings across every asset type in the sample data -
-    Station, Dock, Charger, and Battery - not just batteries/chargers. See
+    """§17's cross-asset risk feed - Station, Dock, Charger, Battery and
+    2W EV in one ranked list, which is the point: it proves the platform can
+    prioritise different asset types within one operations environment. See
     get_predictive_warnings() in backend/repository.py."""
     try:
         return repository.get_predictive_warnings(asset_type=asset_type, min_category=min_category)
