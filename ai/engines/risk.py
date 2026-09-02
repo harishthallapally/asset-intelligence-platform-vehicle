@@ -90,6 +90,61 @@ UNAMBIGUOUS_SIGNAL_CATEGORY = {
 UNAMBIGUOUS_SIGNAL_BOOST = 25.0
 
 
+# §13 lists `confidence` as a required output of the common risk engine, for
+# every asset type. It answers "how sure are we about the NAMED ISSUE", not
+# "how sure are we that this asset is at risk" - the risk score already
+# carries the latter, and conflating them would let a confidently-scored
+# asset with an ambiguous cause read as uncertain overall.
+#
+# Two inputs, both already computed:
+#   - concentration: likely_issue_signal_share, the fraction of total
+#     cross-category deficit pointing at the winning category. One subsystem
+#     clearly implicated scores near 1; evidence spread evenly across four
+#     categories scores near 0.25.
+#   - corroboration: how many independent anomaly signals fired. One metric
+#     drifting is a weaker basis for naming a subsystem than three agreeing,
+#     even when the deficit is equally concentrated.
+#
+# This is a proportion of RULE INPUTS, not a statistical confidence interval,
+# and nothing downstream (API, Copilot) may present it as a probability -
+# same caution the codebase already applies to likely_issue_signal_share.
+CONFIDENCE_FULL_CORROBORATION_SIGNALS = 3
+CONFIDENCE_BANDS = ((0.70, "HIGH"), (0.45, "MEDIUM"))
+
+
+def compute_confidence(signal_share: float, signal_count: int) -> dict:
+    """`confidence` (0-1) and `confidence_band` for a named likely issue.
+
+    Returns 0 / "NOT_APPLICABLE" when no issue was named - an unnamed issue
+    has no confidence to report, and emitting LOW there would imply a weak
+    finding rather than no finding."""
+    if not signal_share:
+        return {"confidence": 0.0, "confidence_band": "NOT_APPLICABLE"}
+
+    corroboration = min(1.0, signal_count / CONFIDENCE_FULL_CORROBORATION_SIGNALS)
+    # Corroboration scales concentration between half and full rather than
+    # gating it: a single strong signal should still be able to name a
+    # subsystem, just less confidently than three agreeing ones.
+    confidence = float(signal_share) * (0.5 + 0.5 * corroboration)
+
+    band = "LOW"
+    for threshold, name in CONFIDENCE_BANDS:
+        if confidence >= threshold:
+            band = name
+            break
+    return {"confidence": round(confidence, 2), "confidence_band": band}
+
+
+def count_detected_signals(detected_signals: str | None) -> int:
+    """Number of distinct anomaly signals in an engine's "; "-joined
+    detected_signals string. The engines' own no-signal sentinels ("No
+    anomalies detected" / "No significant deviations") count as zero."""
+    if not detected_signals:
+        return 0
+    parts = [p.strip() for p in str(detected_signals).split(";")]
+    return len([p for p in parts if p and not p.lower().startswith("no ")])
+
+
 def compute_likely_issue(health_row: pd.Series, detected_signals: str = "") -> dict:
     """
     Pick the most-implicated POC-02 failure category from a health_scores
@@ -175,6 +230,9 @@ def compute_predictive_risk(
                 "priority": PRIORITY_MAP[risk_category],
                 "prediction_window": PREDICTION_WINDOW_MAP[risk_category],
                 **issue,
+                **compute_confidence(
+                    issue["likely_issue_signal_share"], count_detected_signals(row["detected_signals"])
+                ),
                 "contributing_health_score": row["health_score"],
                 "contributing_health_classification": row["classification"],
                 "contributing_anomaly_score": row["anomaly_score"],

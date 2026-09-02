@@ -10,7 +10,14 @@ from __future__ import annotations
 
 import pandas as pd
 
-from ai.engines.risk import PREDICTION_WINDOW_MAP, PRIORITY_MAP, RISK_NOTE, RISK_WEIGHTS
+from ai.engines.risk import (
+    PREDICTION_WINDOW_MAP,
+    PRIORITY_MAP,
+    RISK_NOTE,
+    RISK_WEIGHTS,
+    compute_confidence,
+    count_detected_signals,
+)
 from ai.engines.scoring_utils import classify_risk, clamp
 
 CATEGORY_DIMENSION_WEIGHTS: dict[str, dict[str, float]] = {
@@ -115,6 +122,9 @@ def compute_station_predictive_risk(
                 "priority": PRIORITY_MAP[risk_category],
                 "prediction_window": PREDICTION_WINDOW_MAP[risk_category],
                 **issue,
+                **compute_confidence(
+                    issue["likely_issue_signal_share"], count_detected_signals(row["detected_signals"])
+                ),
                 "contributing_health_score": row["health_score"],
                 "contributing_health_classification": row["classification"],
                 "contributing_anomaly_score": row["anomaly_score"],

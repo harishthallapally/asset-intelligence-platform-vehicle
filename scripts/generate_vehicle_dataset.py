@@ -90,6 +90,17 @@ ERROR_CODES = {
 # calls /demo/inject. The four degrading profiles are deliberately the four
 # §7-§10 scenarios (EV-01..EV-04) - Phase 6 adds the injectable scenario
 # ENGINE; this is just data that already looks like them.
+# Per-vehicle severity multiplier on the degradation ramp, cycled across each
+# cohort. A single uniform severity is what the first version did, and it left
+# every degrading vehicle in a narrow band just under the risk engine's LOW
+# threshold: 100% of the ones that WERE flagged were attributed correctly, but
+# only 47% crossed the line at all and none reached HIGH, so the fleet had no
+# P1 and the Command Center had nothing to rank. A spread means each scenario
+# has vehicles at every stage of getting worse, which is both more realistic
+# and what §16/§17's dashboards need to show. Mirrors the QIS generator's own
+# mix of mild and CRITICAL station profiles.
+SEVERITY_TIERS = [0.5, 1.0, 1.8, 2.8]
+
 PROFILE_MIX = {
     "normal": 170,
     "battery_thermal": 8,       # EV-01
@@ -119,6 +130,7 @@ def build_vehicle_registry(
     rng.shuffle(profiles)
 
     rows = []
+    severity_cursor = 0
     for i in range(vehicle_count):
         home_station = station_ids[i % len(station_ids)]
         _lat, _lon = coordinates_for_station(home_station)
@@ -141,8 +153,11 @@ def build_vehicle_registry(
                 "commissioning_date": commissioned.date(),
                 "status": "ACTIVE",
                 "_profile": profiles[i],
+                "_severity": 0.0 if profiles[i] == "normal" else SEVERITY_TIERS[severity_cursor % len(SEVERITY_TIERS)],
             }
         )
+        if profiles[i] != "normal":
+            severity_cursor += 1
     return pd.DataFrame(rows)
 
 
@@ -205,6 +220,7 @@ def generate_telemetry(
     p_running = P_RUNNING
 
     profile = registry["_profile"].to_numpy()
+    severity = registry["_severity"].to_numpy(dtype=float)
     is_thermal = profile == "battery_thermal"
     is_perf = profile == "battery_performance"
     is_motor = profile == "motor_thermal"
@@ -224,7 +240,9 @@ def generate_telemetry(
 
     chunks = []
     for step_idx, ts in enumerate(timestamps):
-        ramp = ramp_all[step_idx]
+        # Per-vehicle, not per-step: the ramp's SHAPE over time is shared, its
+        # magnitude is this vehicle's own severity tier.
+        ramp = ramp_all[step_idx] * severity
 
         # --- degradation multipliers, zero until the degrade window --------
         thermal_boost = is_thermal * ramp * 9.0            # §7: battery temp up
@@ -400,7 +418,13 @@ def main() -> None:
     registry = build_vehicle_registry(args.vehicles, station_ids, rng)
     telemetry = generate_telemetry(registry, timestamps, args.step_minutes, rng)
 
-    registry.drop(columns=["_profile"]).to_csv(out_dir / "vehicle_master.csv", index=False)
+    registry.drop(columns=["_profile", "_severity"]).to_csv(out_dir / "vehicle_master.csv", index=False)
+    # Ground truth for validation only. Deliberately NOT in
+    # ai/ingestion/schemas.py's CSV_FILES or OPTIONAL_CSV_FILES, so the
+    # platform never ingests it and cannot score against the answer key.
+    registry[["asset_id", "_profile", "_severity"]].rename(
+        columns={"_profile": "profile", "_severity": "severity"}
+    ).to_csv(out_dir / "vehicle_profiles_truth.csv", index=False)
     telemetry.to_csv(out_dir / "vehicle_telemetry.csv", index=False)
 
     size_mb = sum((out_dir / f).stat().st_size for f in ["vehicle_master.csv", "vehicle_telemetry.csv"]) / 1024**2
@@ -420,7 +444,9 @@ def main() -> None:
           + ("   <-- RECALIBRATE P_RUNNING" if drift > 0.15 else ""))
     print("\n  baked-in profiles:")
     for name, count in registry["_profile"].value_counts().items():
-        print(f"    {name:22} {count:>4}")
+        tiers = sorted(registry[registry["_profile"] == name]["_severity"].unique())
+        spread = "" if name == "normal" else f"   severity {tiers}"
+        print(f"    {name:22} {count:>4}{spread}")
 
 
 if __name__ == "__main__":

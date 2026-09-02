@@ -92,15 +92,25 @@ VEHICLE_BASELINE_METRICS = [
 
 # Aggregated with max() rather than mean() over the scoring window - a peak
 # that happened once still matters for these.
+#
+# Only genuine PEAK metrics belong here, and the distinction is not cosmetic.
+# compute_baselines() always aggregates with mean(), so anything listed here
+# compares a 7-day maximum against a 60-day average - two different
+# statistics - which biases every asset upward whether or not anything is
+# wrong. Measured with the event counts included: the 170 healthy vehicles
+# showed deep_discharge_count at 1.01 in-window against a 0.40 baseline and
+# fired a false signal on 21% of them, purely from max-vs-mean.
+#
+# Event counts (deep discharges, error events, comm errors) are therefore
+# deliberately NOT here. For a vehicle those are a rate - "how often does
+# this happen" - not an incident whose worst instance matters, so mean
+# against mean is both the correct comparison and the stable one.
 VEHICLE_MAX_METRICS = [
     "battery_temperature_max",
     "motor_temperature_max",
     "motor_current_max",
     "vehicle_speed_max",
     "max_gap_minutes",
-    "comm_error_count",
-    "error_count",
-    "deep_discharge_count",
 ]
 
 # One metric per §7-§10 scenario, so a rising trend is attributable to a
