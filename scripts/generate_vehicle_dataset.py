@@ -247,7 +247,20 @@ def generate_telemetry(
             np.clip(rng.normal(km_per_running_step, km_per_running_step * 0.3, n_v) * veh_km_scale, 1.0, None),
             0.0,
         )
-        effective_wh_per_km = wh_per_km * perf_energy / veh_eff
+        # Per-trip consumption noise: traffic, gradient, rider load and
+        # ambient all move real Wh/km around from trip to trip. Without it,
+        # energy_per_km is a deterministic function of distance and every
+        # vehicle's baseline standard deviation collapses to ~0.09 Wh/km -
+        # at which point §8's real +24% consumption shift scores z=95, the
+        # metric saturates the penalty for every degrading vehicle equally,
+        # and any trivial real-world variation would look like a failure.
+        # sigma here lands daily energy_per_km at a ~7% coefficient of
+        # variation, so a genuine shift reads as a few sigma rather than
+        # ninety. Applied to energy only - distance is distance - and left
+        # coupled to the SOC drain below, since using more energy really
+        # does discharge the pack faster.
+        trip_conditions = np.clip(rng.normal(1.0, 0.14, n_v), 0.55, 1.7)
+        effective_wh_per_km = wh_per_km * perf_energy * trip_conditions / veh_eff
         energy_kwh = step_km * effective_wh_per_km / 1000.0
         odometer = odometer + step_km
 
