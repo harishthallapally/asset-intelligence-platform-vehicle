@@ -5,7 +5,15 @@ from pathlib import Path
 
 import pandas as pd
 
-from ai.ingestion.schemas import CATEGORY_COLUMNS, CSV_DTYPES, CSV_FILES, TABLE_SCHEMAS, TIMESTAMP_COLUMNS
+from ai.ingestion.schemas import (
+    ALL_CSV_FILES,
+    CATEGORY_COLUMNS,
+    CSV_DTYPES,
+    CSV_FILES,
+    OPTIONAL_CSV_FILES,
+    TABLE_SCHEMAS,
+    TIMESTAMP_COLUMNS,
+)
 
 
 class IngestionError(Exception):
@@ -38,10 +46,10 @@ def _parse_timestamps(table_name: str, df: pd.DataFrame) -> pd.DataFrame:
 
 
 def load_csv_table(raw_data_dir: Path, table_name: str) -> tuple[pd.DataFrame, TableLoadResult]:
-    if table_name not in CSV_FILES:
+    if table_name not in ALL_CSV_FILES:
         raise IngestionError(f"Unknown table: {table_name}")
 
-    source_file = CSV_FILES[table_name]
+    source_file = ALL_CSV_FILES[table_name]
     source_path = raw_data_dir / source_file
     if not source_path.exists():
         raise IngestionError(f"Missing source file: {source_path}")
@@ -76,10 +84,30 @@ def load_csv_table(raw_data_dir: Path, table_name: str) -> tuple[pd.DataFrame, T
 
 
 def load_all_tables(raw_data_dir: Path) -> tuple[dict[str, pd.DataFrame], list[TableLoadResult]]:
+    """Every required table, plus whichever optional tables this dataset
+    happens to carry.
+
+    A missing REQUIRED file is still a hard IngestionError - that is a broken
+    dataset. A missing OPTIONAL file is simply absent: the four QIS-only
+    datasets in data/raw_datasets/ predate 2W EV support and must keep
+    ingesting unchanged, so "no vehicle_master.csv" has to mean "this network
+    has no vehicles", not "this dataset is invalid".
+
+    An optional file that IS present is validated exactly as strictly as a
+    required one - a half-written vehicle_telemetry.csv should fail loudly
+    rather than be silently skipped into a vehicle-free fleet.
+    """
     tables: dict[str, pd.DataFrame] = {}
     results: list[TableLoadResult] = []
 
     for table_name in CSV_FILES:
+        df, result = load_csv_table(raw_data_dir, table_name)
+        tables[table_name] = df
+        results.append(result)
+
+    for table_name, source_file in OPTIONAL_CSV_FILES.items():
+        if not (raw_data_dir / source_file).exists():
+            continue
         df, result = load_csv_table(raw_data_dir, table_name)
         tables[table_name] = df
         results.append(result)

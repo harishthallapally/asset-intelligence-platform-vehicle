@@ -86,6 +86,45 @@ TABLE_SCHEMAS: dict[str, list[str]] = {
         "bms_fault_code",
         "battery_firmware_version",
     ],
+    # --- 2W EV (Phase 1 addendum) -----------------------------------------
+    # Optional tables: see OPTIONAL_CSV_FILES below. A dataset without them
+    # is a valid QIS-only dataset, not a broken one.
+    "vehicle_master": [
+        "asset_id",
+        "asset_sub_type",
+        "manufacturer",
+        "model",
+        "registration_number",
+        "home_station_id",
+        "installation_date",
+        "commissioning_date",
+        "status",
+    ],
+    # §5's "minimum telemetry" list, verbatim, except that §5's `asset_id`
+    # is kept as the id column name (it already matches the common asset
+    # model) rather than being renamed to vehicle_id.
+    "vehicle_telemetry": [
+        "timestamp",
+        "asset_id",
+        "battery_soc",
+        "battery_voltage",
+        "battery_current",
+        "battery_temperature",
+        "motor_temperature",
+        "motor_current",
+        "motor_rpm",
+        "vehicle_speed",
+        "vehicle_odometer",
+        "charging_status",
+        "charging_duration",
+        "energy_consumption",
+        "range_estimate",
+        "gps_latitude",
+        "gps_longitude",
+        "connectivity_status",
+        "error_code",
+        "vehicle_status",
+    ],
     "peripheral_data": [
         "timestamp",
         "station_id",
@@ -111,8 +150,22 @@ CSV_FILES: dict[str, str] = {
     "peripheral_data": "peripheral_data.csv",
 }
 
+# Tables a dataset MAY carry. Loaded when present, skipped silently when not
+# - which is what lets 2W EV be added to the platform without invalidating
+# the four QIS-only datasets already in data/raw_datasets/. Deliberately kept
+# out of CSV_FILES: ai/demo/orchestration.py derives its REQUIRED_CSV_FILES
+# (the "is this directory a usable dataset?" check behind GET /demo/datasets)
+# from CSV_FILES, and an optional table must never make a dataset unusable.
+OPTIONAL_CSV_FILES: dict[str, str] = {
+    "vehicle_master": "vehicle_master.csv",
+    "vehicle_telemetry": "vehicle_telemetry.csv",
+}
+
+ALL_CSV_FILES: dict[str, str] = {**CSV_FILES, **OPTIONAL_CSV_FILES}
+
 TIMESTAMP_COLUMNS: dict[str, list[str]] = {
     "swap_records": ["timestamp_start", "timestamp_end"],
+    "vehicle_telemetry": ["timestamp"],
     "charger_data": ["timestamp"],
     "battery_data": ["timestamp", "last_charge_timestamp", "last_swap_timestamp"],
     "peripheral_data": ["timestamp"],
@@ -185,6 +238,26 @@ CSV_DTYPES: dict[str, dict[str, str]] = {
         "swap_duration_sec": "int32",
     },
     "peripheral_data": {},
+    # Same reasoning as charger_data/battery_data above: 200 vehicles x 728
+    # steps is ~146k rows today, but the full-size local dataset runs a
+    # 40-minute interval (~655k rows) and this table has 13 numeric columns.
+    # float32 for readings, int32 for bounded counters.
+    "vehicle_telemetry": {
+        "battery_soc": "float32",
+        "battery_voltage": "float32",
+        "battery_current": "float32",
+        "battery_temperature": "float32",
+        "motor_temperature": "float32",
+        "motor_current": "float32",
+        "motor_rpm": "int32",
+        "vehicle_speed": "float32",
+        "vehicle_odometer": "float32",
+        "charging_duration": "int32",
+        "energy_consumption": "float32",
+        "range_estimate": "float32",
+        "gps_latitude": "float32",
+        "gps_longitude": "float32",
+    },
 }
 
 # Applied via .astype() AFTER read_csv() completes, not via read_csv's own
@@ -203,4 +276,5 @@ CATEGORY_COLUMNS: dict[str, list[str]] = {
     "battery_data": ["battery_status", "bms_status", "bms_fault_code", "battery_firmware_version"],
     "swap_records": ["swap_status", "failure_reason", "operator_id"],
     "peripheral_data": ["peripheral_type", "parameter", "unit", "status", "severity"],
+    "vehicle_telemetry": ["charging_status", "connectivity_status", "error_code", "vehicle_status"],
 }

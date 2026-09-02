@@ -71,6 +71,16 @@ QIS_EXTENSION_COLUMNS: list[str] = [
     "dock_position",
 ]
 
+VEHICLE_EXTENSION_COLUMNS: list[str] = [
+    "registration_number",
+    "home_station_id",
+]
+
+# Fixed order for the concatenated registry. Declared once, here, rather than
+# derived from whichever frames happen to be present - see
+# concat_asset_frames() for why that distinction matters.
+ALL_EXTENSION_COLUMNS: list[str] = QIS_EXTENSION_COLUMNS + VEHICLE_EXTENSION_COLUMNS
+
 
 def order_asset_columns(df: pd.DataFrame, extension_columns: list[str] | None = None) -> pd.DataFrame:
     """Common block first (always in COMMON_ASSET_COLUMNS order), then this
@@ -89,3 +99,23 @@ def order_asset_columns(df: pd.DataFrame, extension_columns: list[str] | None = 
             result[col] = None
     extras = [c for c in (extension_columns or []) if c in result.columns]
     return result[COMMON_ASSET_COLUMNS + extras]
+
+
+def concat_asset_frames(frames: list[pd.DataFrame]) -> pd.DataFrame:
+    """Combine per-asset-type registry frames into one asset_master.
+
+    Not a bare pd.concat. Each type contributes only its OWN extension
+    columns, so the frames genuinely differ in shape, and pd.concat resolves
+    that by ordering columns as first-frame-wins then appending the rest -
+    meaning asset_master's column order would depend on which asset types a
+    dataset happens to contain and in what order they were built. A QIS-only
+    dataset and a QIS+vehicle dataset would then produce different column
+    orders for the same rows, which surfaces as reordered keys in the /assets
+    JSON. Reindexing onto the full declared union pins the order instead, and
+    fills each type's missing extension columns with null.
+    """
+    present = [f for f in frames if f is not None and not f.empty]
+    columns = COMMON_ASSET_COLUMNS + ALL_EXTENSION_COLUMNS
+    if not present:
+        return pd.DataFrame(columns=columns)
+    return pd.concat(present, ignore_index=True).reindex(columns=columns)

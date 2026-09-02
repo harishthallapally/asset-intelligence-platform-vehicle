@@ -7,9 +7,12 @@ from pathlib import Path
 import pandas as pd
 
 from ai.asset_model import (
+    ASSET_TYPE_2W_EV,
     ASSET_TYPE_QIS,
     QIS_EXTENSION_COLUMNS,
     SUB_TYPE_QIS_DOCK,
+    VEHICLE_EXTENSION_COLUMNS,
+    concat_asset_frames,
     order_asset_columns,
 )
 from ai.ingestion.loader import TableLoadResult, load_all_tables
@@ -90,6 +93,73 @@ def build_asset_master(
     return order_asset_columns(assets, QIS_EXTENSION_COLUMNS)
 
 
+def build_vehicle_master(
+    vehicle_master: pd.DataFrame,
+    vehicle_telemetry: pd.DataFrame | None = None,
+) -> pd.DataFrame:
+    """Build the 2W EV slice of the asset registry, in the same common asset
+    model shape build_asset_master() produces for QIS docks (§4).
+
+    The two types are deliberately built by separate functions rather than one
+    parameterised one: what they share is the OUTPUT shape, not the derivation.
+    A dock's location is its station's city and its live state is dock_status;
+    a vehicle's registry location is its home depot's city while its live state
+    comes from its most recent telemetry row. Forcing those through one
+    function would mean a config dict of column mappings that is harder to read
+    than the two explicit functions.
+
+    `location`/`latitude`/`longitude` are the vehicle's HOME BASE, derived from
+    home_station_id exactly as a dock's are - not its live position. Live GPS
+    is per-reading and belongs in vehicle_telemetry (§5 gps_latitude/
+    gps_longitude); putting a moving vehicle's current coordinates in a
+    registry table would make asset_master go stale between ingests.
+
+    `status` (registry lifecycle) comes from vehicle_master.csv, while
+    `operational_status` (§4's operational_state) is the latest reported
+    vehicle_status - the same split as a dock's ACTIVE registry row carrying a
+    live dock_status.
+    """
+    vehicles = vehicle_master.copy()
+    vehicles["asset_id"] = vehicles["asset_id"].astype(str)
+    vehicles["asset_type"] = ASSET_TYPE_2W_EV
+    vehicles["location"] = vehicles["home_station_id"].map(location_for_station)
+    coordinates = [coordinates_for_station(sid) for sid in vehicles["home_station_id"]]
+    vehicles["latitude"] = [lat for lat, _lon in coordinates]
+    vehicles["longitude"] = [lon for _lat, lon in coordinates]
+
+    latest = _latest_vehicle_telemetry(vehicle_telemetry)
+    vehicles["last_seen"] = vehicles["asset_id"].map(latest["last_seen"])
+    # A vehicle with no telemetry at all has no live state to report. Falling
+    # back to the registry `status` would claim it is ACTIVE on no evidence,
+    # which is precisely the case §6's connectivity monitoring exists to
+    # surface - so it stays null and the connectivity dimension can see it.
+    vehicles["operational_status"] = vehicles["asset_id"].map(latest["vehicle_status"])
+
+    return order_asset_columns(vehicles, VEHICLE_EXTENSION_COLUMNS)
+
+
+def _latest_vehicle_telemetry(vehicle_telemetry: pd.DataFrame | None) -> dict[str, pd.Series]:
+    """Per vehicle: its most recent telemetry timestamp and the vehicle_status
+    reported at that timestamp. Empty Series when the dataset carries no
+    vehicle telemetry, so every caller degrades to nulls rather than raising."""
+    empty = {"last_seen": pd.Series(dtype="datetime64[ns]"), "vehicle_status": pd.Series(dtype=object)}
+    if vehicle_telemetry is None or vehicle_telemetry.empty:
+        return empty
+
+    df = vehicle_telemetry[["asset_id", "timestamp", "vehicle_status"]].copy()
+    df = df[df["timestamp"].notna()]
+    if df.empty:
+        return empty
+    # idxmax over timestamp per asset, not .last() on a sort - sort order of
+    # equal timestamps is not guaranteed and this table is not written in
+    # asset order.
+    latest_rows = df.loc[df.groupby("asset_id")["timestamp"].idxmax()].set_index("asset_id")
+    return {
+        "last_seen": latest_rows["timestamp"],
+        "vehicle_status": latest_rows["vehicle_status"].astype(object),
+    }
+
+
 def write_parquet_tables(
     tables: dict[str, pd.DataFrame],
     processed_data_dir: Path,
@@ -131,7 +201,15 @@ def write_manifest(
 def run_ingestion(raw_data_dir: Path, processed_data_dir: Path) -> dict:
     tables, load_results = load_all_tables(raw_data_dir)
 
-    asset_master = build_asset_master(tables["station_dock_master"], tables.get("charger_data"))
+    # One registry across every asset type present (§4). A dataset with no
+    # vehicle_master.csv simply contributes no vehicle rows - see
+    # load_all_tables()'s note on optional tables.
+    asset_frames = [build_asset_master(tables["station_dock_master"], tables.get("charger_data"))]
+    if "vehicle_master" in tables:
+        asset_frames.append(
+            build_vehicle_master(tables["vehicle_master"], tables.get("vehicle_telemetry"))
+        )
+    asset_master = concat_asset_frames(asset_frames)
     tables["asset_master"] = asset_master
 
     written = write_parquet_tables(tables, processed_data_dir)

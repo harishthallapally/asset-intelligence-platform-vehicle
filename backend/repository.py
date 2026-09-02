@@ -18,7 +18,7 @@ from datetime import date, datetime
 
 import pandas as pd
 
-from ai.asset_model import COMMON_ASSET_COLUMNS
+from ai.asset_model import ASSET_TYPE_QIS, COMMON_ASSET_COLUMNS
 from ai.datastore import load_processed_table
 from ai.engines.battery_health import compute_battery_health_scores
 from ai.engines.field_actions import create_field_action, list_field_actions
@@ -165,6 +165,19 @@ def get_asset_overview() -> pd.DataFrame:
     master = _safe_load("asset_master")
     if master.empty:
         return pd.DataFrame(columns=ASSET_SUMMARY_COLUMNS)
+
+    # asset_master is the registry for EVERY asset type since the addendum's
+    # §4 refactor, but everything this function joins on - asset_health_scores,
+    # asset_anomaly_scores, asset_predictive_risk - is dock-level. Without this
+    # filter a vehicle would appear here as a row of nulls: /assets would list
+    # 200 unscored assets, and get_operations_summary()'s total would count
+    # them while none of its health buckets could, so the buckets would stop
+    # summing to the total. Vehicles get their own overview in the 2W EV
+    # router; the cross-asset view is /operations and /dashboard.
+    if "asset_type" in master.columns:
+        master = master[master["asset_type"] == ASSET_TYPE_QIS]
+        if master.empty:
+            return pd.DataFrame(columns=ASSET_SUMMARY_COLUMNS)
 
     # Whatever of the common model this dataset's asset_master actually has,
     # plus the QIS extension columns. station_id is served (it is in
