@@ -1,0 +1,404 @@
+<title>Asset Intelligence Platform — System Architecture</title>
+<style>
+  :root {
+    --ground:#FBFCFD; --panel:#FFFFFF; --outer:#F7F9FC; --flow:#EDF2FB; --box:#F2F5FA;
+    --grid:#DFE7F1; --line:#DCE3EE; --edge:#E6EBF3;
+    --ink:#131B2B; --ink2:#33415A; --muted:#6B7A93; --faint:#8B99AF;
+    --blue:#2563EB; --violet:#7C4DDF; --amber:#DD8A1C; --green:#0E9F6E;
+    --red:#DC2626; --teal:#0D9488; --dbx:#1E4D8C;
+    --redbox:#FEF2F2; --rededge:#FBD5D5;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root:not([data-theme="light"]) {
+      --ground:#0D131E; --panel:#151D2B; --outer:#111825; --flow:#16202F; --box:#141C29;
+      --grid:#1D2634; --line:#2A3547; --edge:#242F40;
+      --ink:#E9F0F8; --ink2:#C0CBDA; --muted:#8CA0BA; --faint:#75879F;
+      --blue:#5E97FF; --violet:#A98BFF; --amber:#EDAB4B; --green:#2FD09A;
+      --red:#F87171; --teal:#2DD4BF; --dbx:#6BA6E8;
+      --redbox:#251519; --rededge:#4A2226;
+    }
+  }
+  :root[data-theme="dark"] {
+    --ground:#0D131E; --panel:#151D2B; --outer:#111825; --flow:#16202F; --box:#141C29;
+    --grid:#1D2634; --line:#2A3547; --edge:#242F40;
+    --ink:#E9F0F8; --ink2:#C0CBDA; --muted:#8CA0BA; --faint:#75879F;
+    --blue:#5E97FF; --violet:#A98BFF; --amber:#EDAB4B; --green:#2FD09A;
+    --red:#F87171; --teal:#2DD4BF; --dbx:#6BA6E8;
+    --redbox:#251519; --rededge:#4A2226;
+  }
+
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    background: var(--ground);
+    color: var(--ink);
+    font-family: ui-sans-serif, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+    -webkit-font-smoothing: antialiased;
+  }
+  .wrap { max-width: 1560px; margin: 0 auto; padding: 28px 24px 72px; }
+
+  figure { margin: 0; }
+  .scroller { overflow-x: auto; border-radius: 14px; }
+  svg.diagram { display: block; width: 100%; min-width: 1180px; height: auto; }
+
+  /* ---- diagram type ---- */
+  .d-title  { font-size: 34px; font-weight: 800; fill: var(--ink); letter-spacing: -0.4px; }
+  .d-sub    { font-size: 15px; font-weight: 500; fill: var(--muted); }
+  .zone-lbl { font-size: 15.5px; font-weight: 700; fill: var(--ink); }
+  .box-lbl  { font-size: 13.5px; font-weight: 650; fill: var(--ink2); letter-spacing: 0.2px; }
+  .box-cap  { font-size: 11.5px; font-weight: 450; fill: var(--faint); }
+  .n-title  { font-size: 15px; font-weight: 700; fill: var(--ink); }
+  .n-sub    { font-size: 12px; font-weight: 450; fill: var(--muted); }
+  .n-note   { font-size: 12.5px; font-weight: 500; fill: var(--faint); }
+  .a-lbl    { font-size: 11.5px; font-weight: 500;
+              font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+
+  /* ---- diagram surfaces ---- */
+  .surf-outer { fill: var(--outer); stroke: var(--edge); stroke-width: 1.5; }
+  .surf-zone  { fill: none;         stroke: var(--line); stroke-width: 1.5; }
+  .surf-flow  { fill: var(--flow);  stroke: none; }
+  .surf-box   { fill: var(--box);   stroke: none; }
+  .surf-red   { fill: var(--redbox); stroke: var(--rededge); stroke-width: 1.5; }
+  .chip       { fill: var(--outer); }
+  .chip-flow  { fill: var(--flow); }
+
+  /* ---- tiles + glyphs ---- */
+  .t-blue   { fill: var(--blue); }
+  .t-violet { fill: var(--violet); }
+  .t-amber  { fill: var(--amber); }
+  .t-teal   { fill: var(--teal); }
+  .t-green  { fill: var(--green); }
+  .t-red    { fill: var(--red); }
+  .t-dbx    { fill: var(--dbx); }
+  .t-slate  { fill: var(--ink2); }
+  .g        { fill: #FFFFFF; }
+  .g-s      { fill: none; stroke: #FFFFFF; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
+
+  /* ---- edges ---- */
+  .e         { fill: none; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
+  .e-blue    { stroke: var(--blue); }
+  .e-violet  { stroke: var(--violet); }
+  .e-green   { stroke: var(--green); }
+  .e-red     { stroke: var(--red); }
+  .e-grey    { stroke: var(--faint); }
+  .e-dbx     { stroke: var(--dbx); }
+  .dash      { stroke-dasharray: 5 5; }
+  .l-blue   { fill: var(--blue); }
+  .l-violet { fill: var(--violet); }
+  .l-green  { fill: var(--green); }
+  .l-red    { fill: var(--red); }
+  .l-grey   { fill: var(--faint); }
+  .l-dbx    { fill: var(--dbx); }
+
+  /* ---- page furniture ---- */
+  .lede { max-width: 66ch; font-size: 15px; line-height: 1.6; color: var(--ink2); margin: 0 0 22px; }
+  figcaption { margin-top: 18px; font-size: 13.5px; line-height: 1.6; color: var(--muted); max-width: 78ch; }
+  .legend { display: flex; flex-wrap: wrap; gap: 8px 20px; margin: 22px 0 0; padding: 0; list-style: none; }
+  .legend li { display: flex; align-items: center; gap: 8px; font-size: 12.5px; color: var(--ink2); }
+  .sw { width: 22px; height: 4px; border-radius: 2px; flex: none; }
+  .sw.dashed { height: 0; border-top: 3px dashed currentColor; border-radius: 0; }
+  .notes { margin-top: 40px; display: grid; gap: 20px; grid-template-columns: repeat(auto-fit, minmax(258px, 1fr)); }
+  .note { background: var(--panel); border: 1px solid var(--edge); border-radius: 12px; padding: 16px 18px; }
+  .note h3 { margin: 0 0 8px; font-size: 12px; font-weight: 700; letter-spacing: 0.7px;
+             text-transform: uppercase; color: var(--muted); }
+  .note p { margin: 0; font-size: 13.5px; line-height: 1.62; color: var(--ink2); }
+  .note code { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+               font-size: 12.5px; color: var(--ink); }
+</style>
+
+<div class="wrap">
+  <figure>
+    <div class="scroller">
+      <svg class="diagram" viewBox="0 0 2000 1376" role="img"
+           aria-label="System architecture of the Asset Intelligence Platform. A field operations user requests the Next.js dashboard on Vercel, which calls a FastAPI service running as a Databricks App or Docker container. The service routes through eight API routers to a repository layer that assembles asset context, and to an AI Copilot that sends structured JSON to the Anthropic Claude API for explanation only. The same service triggers a scoring pipeline of ingestion, feature and baseline building, health and anomaly scoring, and risk and recommendation engines, which writes Parquet tables back to the data layer that the request path reads. A Databricks Unity Catalog lakehouse provides the optional production data path.">
+        <defs>
+          <pattern id="dots" width="26" height="26" patternUnits="userSpaceOnUse">
+            <circle cx="1.5" cy="1.5" r="1.5" fill="var(--grid)"/>
+          </pattern>
+          <marker id="ab" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+            <path d="M0 0.6 L9.5 5 L0 9.4 Z" fill="var(--blue)"/>
+          </marker>
+          <marker id="av" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+            <path d="M0 0.6 L9.5 5 L0 9.4 Z" fill="var(--violet)"/>
+          </marker>
+          <marker id="ag" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+            <path d="M0 0.6 L9.5 5 L0 9.4 Z" fill="var(--green)"/>
+          </marker>
+          <marker id="ar" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+            <path d="M0 0.6 L9.5 5 L0 9.4 Z" fill="var(--red)"/>
+          </marker>
+          <marker id="as" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+            <path d="M0 0.6 L9.5 5 L0 9.4 Z" fill="var(--faint)"/>
+          </marker>
+          <marker id="ad" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+            <path d="M0 0.6 L9.5 5 L0 9.4 Z" fill="var(--dbx)"/>
+          </marker>
+        </defs>
+
+        <rect x="0" y="0" width="2000" height="1376" fill="var(--ground)"/>
+        <rect x="0" y="0" width="2000" height="1376" fill="url(#dots)"/>
+
+        <text class="d-title" x="70" y="90">Asset Intelligence Platform — System Architecture</text>
+
+        <g transform="translate(0,-24)">
+        <!-- ============ containers ============ -->
+        <rect class="surf-outer" x="70" y="160" width="1860" height="1185" rx="22"/>
+        <rect class="surf-zone"  x="355" y="205" width="1180" height="1010" rx="16"/>
+        <text class="zone-lbl" x="385" y="245">Deployment — Databricks Apps / Docker container</text>
+
+        <rect class="surf-flow" x="385" y="268" width="1120" height="580" rx="13"/>
+        <text class="box-lbl" x="412" y="301">Request &amp; Scoring Flow</text>
+        <text class="box-cap" x="412" y="322">bootstrap on start · POST /demo/reset · background live-update cycle</text>
+
+        <!-- ============ left column: user + dashboard ============ -->
+        <rect class="t-slate" x="140" y="352" width="34" height="34" rx="9"/>
+        <circle class="g" cx="157" cy="364" r="4.6"/>
+        <path class="g" d="M147.5 378a9.5 9.5 0 0 1 19 0Z"/>
+        <text class="n-title" x="190" y="375">User</text>
+        <text class="n-sub" x="140" y="406">Field operations team</text>
+        <text class="n-sub" x="140" y="424">reviews assets, asks Copilot</text>
+
+        <rect class="t-blue" x="140" y="1000" width="34" height="34" rx="9"/>
+        <rect class="g-s" x="147" y="1008" width="20" height="17" rx="2.5"/>
+        <path class="g-s" d="M147 1014h20"/>
+        <text class="n-title" x="190" y="1023">Next.js Dashboard</text>
+        <text class="n-sub" x="140" y="1062">Vercel · React 19 · Recharts</text>
+        <text class="n-sub" x="140" y="1080">10 operator screens</text>
+
+        <!-- ============ row 1 — request path ============ -->
+        <!-- 1. FastAPI Service -->
+        <rect class="t-blue" x="415" y="366" width="34" height="34" rx="9"/>
+        <rect class="g" x="423" y="374" width="18" height="6" rx="2"/>
+        <rect class="g" x="423" y="386" width="18" height="6" rx="2"/>
+        <text class="n-title" x="461" y="389">FastAPI Service</text>
+        <text class="n-sub" x="415" y="428">uvicorn · CORS ·</text>
+        <text class="n-sub" x="415" y="446">background tasks</text>
+
+        <!-- 2. API Routers -->
+        <rect class="t-blue" x="712" y="366" width="34" height="34" rx="9"/>
+        <circle class="g" cx="722" cy="376" r="2.2"/><rect class="g" x="728" y="374.5" width="12" height="3" rx="1.5"/>
+        <circle class="g" cx="722" cy="383" r="2.2"/><rect class="g" x="728" y="381.5" width="12" height="3" rx="1.5"/>
+        <circle class="g" cx="722" cy="390" r="2.2"/><rect class="g" x="728" y="388.5" width="12" height="3" rx="1.5"/>
+        <text class="n-title" x="758" y="389">API Routers</text>
+        <text class="n-sub" x="712" y="428">assets · batteries · stations</text>
+        <text class="n-sub" x="712" y="446">chargers · dashboard · copilot</text>
+
+        <!-- 3. Repository -->
+        <rect class="t-blue" x="1009" y="366" width="34" height="34" rx="9"/>
+        <rect class="g" x="1017" y="374" width="7.5" height="7.5" rx="1.5"/>
+        <rect class="g" x="1027.5" y="374" width="7.5" height="7.5" rx="1.5"/>
+        <rect class="g" x="1017" y="384.5" width="7.5" height="7.5" rx="1.5"/>
+        <rect class="g" x="1027.5" y="384.5" width="7.5" height="7.5" rx="1.5"/>
+        <text class="n-title" x="1055" y="389">Repository</text>
+        <text class="n-sub" x="1009" y="428">Joins scores, features</text>
+        <text class="n-sub" x="1009" y="446">and events per asset</text>
+
+        <!-- 4. AI Copilot -->
+        <rect class="t-teal" x="1307" y="366" width="34" height="34" rx="9"/>
+        <path class="g-s" d="M1315 375.5h18v10h-9l-5 4.5v-4.5h-4z"/>
+        <text class="n-title" x="1353" y="389">AI Copilot</text>
+        <text class="n-sub" x="1307" y="428">Structured JSON →</text>
+        <text class="n-sub" x="1307" y="446">grounded explanation</text>
+
+        <!-- row 1 edges -->
+        <path class="e e-blue" d="M232 372h163" marker-end="url(#ab)"/>
+        <rect class="chip" x="287" y="363" width="60" height="17" rx="3"/>
+        <text class="a-lbl l-blue" x="317" y="376" text-anchor="middle">request</text>
+
+        <path class="e e-blue" d="M597 383h95" marker-end="url(#ab)"/>
+        <rect class="chip-flow" x="621" y="374" width="46" height="17" rx="3"/>
+        <text class="a-lbl l-blue" x="644" y="387" text-anchor="middle">route</text>
+
+        <path class="e e-blue" d="M861 383h128" marker-end="url(#ab)"/>
+        <rect class="chip-flow" x="891" y="374" width="67" height="17" rx="3"/>
+        <text class="a-lbl l-blue" x="925" y="387" text-anchor="middle">assemble</text>
+
+        <path class="e e-blue" d="M1150 383h137" marker-end="url(#ab)"/>
+        <rect class="chip-flow" x="1188" y="374" width="60" height="17" rx="3"/>
+        <text class="a-lbl l-blue" x="1218" y="387" text-anchor="middle">context</text>
+
+        <!-- ============ external AI ============ -->
+        <rect class="surf-red" x="1600" y="300" width="290" height="212" rx="14"/>
+        <text class="box-lbl" x="1626" y="337" fill="var(--red)">External AI Service</text>
+
+        <rect class="t-red" x="1626" y="362" width="34" height="34" rx="9"/>
+        <path class="g" d="M1643 369.5l2.6 5.9 5.9 2.6-5.9 2.6-2.6 5.9-2.6-5.9-5.9-2.6 5.9-2.6z"/>
+        <text class="n-title" x="1672" y="385">Anthropic Claude</text>
+        <text class="n-sub" x="1626" y="424">claude-opus-5 · explains</text>
+        <text class="n-sub" x="1626" y="442">structured results only</text>
+        <text class="n-sub" x="1626" y="472">Never computes health, anomaly</text>
+        <text class="n-sub" x="1626" y="490">or risk — guardrailed per §12.1</text>
+
+        <path class="e e-red" d="M1448 385h144" marker-end="url(#ar)"/>
+        <text class="a-lbl l-red" x="1520" y="374" text-anchor="middle">context + question</text>
+
+        <path class="e e-red" d="M1592 419h-144" marker-end="url(#ar)"/>
+        <text class="a-lbl l-red" x="1520" y="441" text-anchor="middle">explanation</text>
+
+        <!-- ============ row 1 → row 2 trigger ============ -->
+        <path class="e e-violet" d="M432 464v162" marker-end="url(#av)"/>
+        <rect class="chip-flow" x="398" y="536" width="68" height="17" rx="3"/>
+        <text class="a-lbl l-violet" x="432" y="549" text-anchor="middle">pipeline</text>
+
+        <!-- ============ row 2 — scoring pipeline ============ -->
+        <!-- 1. Ingestion -->
+        <rect class="t-violet" x="415" y="640" width="34" height="34" rx="9"/>
+        <path class="g-s" d="M432 647v12m0 0l-4.5-4.5M432 659l4.5-4.5M424 665h16"/>
+        <text class="n-title" x="461" y="663">Ingestion</text>
+        <text class="n-sub" x="415" y="702">5 raw CSVs → typed tables</text>
+        <text class="n-sub" x="415" y="720">+ QIS asset registry</text>
+
+        <!-- 2. Features & Baselines -->
+        <rect class="t-violet" x="712" y="640" width="34" height="34" rx="9"/>
+        <rect class="g" x="720" y="659" width="4.5" height="8" rx="1.5"/>
+        <rect class="g" x="727" y="653" width="4.5" height="14" rx="1.5"/>
+        <rect class="g" x="734" y="648" width="4.5" height="19" rx="1.5"/>
+        <text class="n-title" x="758" y="663">Features</text>
+        <text class="n-sub" x="712" y="702">Daily aggregates +</text>
+        <text class="n-sub" x="712" y="720">30-day rolling baselines</text>
+
+        <!-- 3. Health &amp; Anomaly -->
+        <rect class="t-violet" x="1009" y="640" width="34" height="34" rx="9"/>
+        <path class="g-s" d="M1016 657h4.5l3-7 4.5 14 3.5-9 2.5 2h5"/>
+        <text class="n-title" x="1055" y="663">Health &amp; Anomaly</text>
+        <text class="n-sub" x="1009" y="702">Dimension scores ·</text>
+        <text class="n-sub" x="1009" y="720">deviation vs baseline</text>
+
+        <!-- 4. Risk &amp; Actions -->
+        <rect class="t-violet" x="1307" y="640" width="34" height="34" rx="9"/>
+        <circle class="g-s" cx="1324" cy="657" r="8"/>
+        <circle class="g" cx="1324" cy="657" r="2.8"/>
+        <text class="n-title" x="1353" y="663">Risk &amp; Actions</text>
+        <text class="n-sub" x="1307" y="702">Risk % · window · P1–P4</text>
+        <text class="n-sub" x="1307" y="720">+ ranked field checklist</text>
+
+        <!-- row 2 edges -->
+        <path class="e e-grey" d="M547 657h145" marker-end="url(#as)"/>
+        <rect class="chip-flow" x="593" y="648" width="53" height="17" rx="3"/>
+        <text class="a-lbl l-grey" x="619" y="661" text-anchor="middle">derive</text>
+
+        <path class="e e-grey" d="M836 657h153" marker-end="url(#as)"/>
+        <rect class="chip-flow" x="893" y="648" width="46" height="17" rx="3"/>
+        <text class="a-lbl l-grey" x="916" y="661" text-anchor="middle">score</text>
+
+        <path class="e e-grey" d="M1199 657h88" marker-end="url(#as)"/>
+        <rect class="chip-flow" x="1197" y="648" width="64" height="17" rx="3"/>
+        <text class="a-lbl l-grey" x="1229" y="661" text-anchor="middle">predict</text>
+
+        <text class="n-note" x="415" y="795">Each stage runs as an independent pipeline per asset type — QIS Docks · Chargers · Batteries · Stations</text>
+
+        <!-- ============ data layer ============ -->
+        <rect class="surf-box" x="385" y="920" width="700" height="250" rx="13"/>
+        <text class="box-lbl" x="412" y="953">Data Layer — local to the container</text>
+
+        <rect class="t-amber" x="425" y="1000" width="34" height="34" rx="9"/>
+        <rect class="g" x="432" y="1007" width="20" height="5" rx="2"/>
+        <rect class="g" x="432" y="1014.5" width="20" height="5" rx="2"/>
+        <rect class="g" x="432" y="1022" width="20" height="5" rx="2"/>
+        <text class="n-title" x="471" y="1023">Raw CSV Datasets</text>
+        <text class="n-sub" x="425" y="1062">4 named datasets ·</text>
+        <text class="n-sub" x="425" y="1080">5 tables each</text>
+
+        <rect class="t-amber" x="650" y="1000" width="34" height="34" rx="9"/>
+        <rect class="g" x="657" y="1007" width="20" height="5" rx="2"/>
+        <rect class="g" x="657" y="1014.5" width="20" height="5" rx="2"/>
+        <rect class="g" x="657" y="1022" width="20" height="5" rx="2"/>
+        <text class="n-title" x="696" y="1023">Processed Parquet</text>
+        <text class="n-sub" x="650" y="1062">39 scored tables +</text>
+        <text class="n-sub" x="650" y="1080">JSON manifests</text>
+
+        <rect class="t-violet" x="875" y="1000" width="34" height="34" rx="9"/>
+        <path class="g-s" d="M887 1015v-3.5a5 5 0 0 1 10 0v3.5"/>
+        <rect class="g" x="884" y="1015" width="16" height="12" rx="2.5"/>
+        <text class="n-title" x="921" y="1023">Config &amp; Secrets</text>
+        <text class="n-sub" x="875" y="1062">pydantic-settings ·</text>
+        <text class="n-sub" x="875" y="1080">ANTHROPIC_API_KEY</text>
+
+        <!-- ============ databricks lakehouse ============ -->
+        <rect class="surf-box" x="1115" y="920" width="390" height="250" rx="13"/>
+        <text class="box-lbl" x="1142" y="953">Cloud Data Path — Databricks</text>
+        <text class="box-cap" x="1142" y="974">optional: replaces the local files in production</text>
+
+        <rect class="t-dbx" x="1155" y="1000" width="34" height="34" rx="9"/>
+        <path class="g" d="M1163 1010l9-4 9 4-9 4z"/>
+        <path class="g" d="M1163 1019l9-4 9 4-9 4z"/>
+        <text class="n-title" x="1201" y="1023">Unity Catalog</text>
+        <text class="n-sub" x="1155" y="1062">Bronze Delta +</text>
+        <text class="n-sub" x="1155" y="1080">Silver aggregates</text>
+
+        <rect class="t-amber" x="1330" y="1000" width="34" height="34" rx="9"/>
+        <rect class="g" x="1337" y="1007" width="20" height="5" rx="2"/>
+        <rect class="g" x="1337" y="1014.5" width="20" height="5" rx="2"/>
+        <rect class="g" x="1337" y="1022" width="20" height="5" rx="2"/>
+        <text class="n-title" x="1376" y="1023">UC Volumes</text>
+        <text class="n-sub" x="1330" y="1062">raw + processed</text>
+        <text class="n-sub" x="1330" y="1080">mounted for Apps</text>
+
+        <!-- ============ store edges ============ -->
+        <path class="e e-green" d="M1324 736v130H740v46" marker-end="url(#ag)"/>
+        <rect class="chip" x="956" y="857" width="109" height="17" rx="3"/>
+        <text class="a-lbl l-green" x="1010" y="870" text-anchor="middle">write .parquet</text>
+
+        <path class="e e-blue dash" d="M645 918v-66" marker-end="url(#ab)"/>
+        <rect class="chip" x="625" y="881" width="40" height="17" rx="3"/>
+        <text class="a-lbl l-blue" x="645" y="894" text-anchor="middle">read</text>
+
+        <path class="e e-violet dash" d="M892 918v-66" marker-end="url(#av)"/>
+        <rect class="chip" x="862" y="881" width="60" height="17" rx="3"/>
+        <text class="a-lbl l-violet" x="892" y="894" text-anchor="middle">secrets</text>
+
+        <path class="e e-dbx dash" d="M1172 918v-66" marker-end="url(#ad)"/>
+        <rect class="chip" x="1131" y="881" width="82" height="17" rx="3"/>
+        <text class="a-lbl l-dbx" x="1172" y="894" text-anchor="middle">cloud path</text>
+
+        <!-- ============ response sweep ============ -->
+        <path class="e e-green" d="M415 400H368v858H232v-150" marker-end="url(#ag)"/>
+        <rect class="chip" x="647" y="1249" width="226" height="17" rx="3"/>
+        <text class="a-lbl l-green" x="760" y="1262" text-anchor="middle">dashboard JSON + copilot answer</text>
+        </g>
+      </svg>
+    </div>
+
+    <figcaption>
+      The request path (blue) and the scoring pipeline (violet) are separate loops that meet at the
+      Parquet store: the pipeline writes scored tables, every API read serves them from an
+      mtime-keyed cache, so a <code>/demo/reset</code> or a live-update tick is visible on the very next request.
+    </figcaption>
+
+    <ul class="legend">
+      <li><span class="sw" style="background:var(--blue)"></span>Request path</li>
+      <li><span class="sw" style="background:var(--violet)"></span>Scoring engines</li>
+      <li><span class="sw" style="background:var(--amber)"></span>Storage</li>
+      <li><span class="sw" style="background:var(--green)"></span>Writes &amp; response</li>
+      <li><span class="sw" style="background:var(--red)"></span>Outside the platform</li>
+      <li><span class="sw dashed" style="color:var(--muted)"></span>Configuration / optional source</li>
+    </ul>
+  </figure>
+
+  <div class="notes">
+    <div class="note">
+      <h3>Why the LLM sits at the end</h3>
+      <p>Health, anomaly, risk and priority are computed by rule-based engines before Claude is
+      ever called. The Copilot receives an already-scored JSON context and is guardrailed to
+      explain it — never to produce a number of its own.</p>
+    </div>
+    <div class="note">
+      <h3>Four pipelines, one shape</h3>
+      <p>Ingestion → features → health/anomaly → risk → recommendations runs independently for
+      QIS docks, chargers, batteries and stations. Adding an asset type adds a pipeline, not a
+      special case in an existing one.</p>
+    </div>
+    <div class="note">
+      <h3>What triggers a rebuild</h3>
+      <p><code>scripts/bootstrap.py</code> on container start, <code>POST /demo/reset</code> on
+      demand, and the background live-update cycle when
+      <code>DATA_DRIFT_INTERVAL_SECONDS</code> is set — each rewrites the Parquet tables in place.</p>
+    </div>
+    <div class="note">
+      <h3>Two deployment targets</h3>
+      <p>The same image runs as a Databricks App (<code>app.yaml</code>, secret-injected API key)
+      or as a plain container (<code>Dockerfile</code>). The dashboard deploys separately to Vercel
+      and talks to it over CORS.</p>
+    </div>
+  </div>
+</div>

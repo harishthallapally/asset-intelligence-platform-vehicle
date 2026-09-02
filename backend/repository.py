@@ -1,0 +1,2138 @@
+"""
+Read-only data access layer for the API. Joins the Parquet outputs written
+by steps 1-5 (ai/ingestion, ai/features, ai/engines) into the shapes the
+FastAPI routers hand back. No scoring/business logic lives here — this only
+selects, joins, sorts, and cleans values for JSON.
+
+Reads Parquet fresh on every call rather than caching in memory. At POC
+scale (15 assets, ~40k telemetry rows) this is sub-second and guarantees the
+API always reflects whatever is currently on disk — important once step 8's
+demo reset starts rewriting these files under a running server.
+"""
+
+from __future__ import annotations
+
+import math
+from collections import Counter
+from datetime import date, datetime
+
+import pandas as pd
+
+from ai.datastore import load_processed_table
+from ai.engines.battery_health import compute_battery_health_scores
+from ai.engines.field_actions import create_field_action, list_field_actions
+from ai.engines.scoring_utils import classify_health
+from ai.features.baselines import compute_baselines, compute_latest_window, compute_trends
+from ai.features.battery_engineering import BATTERY_BASELINE_METRICS, TREND_METRICS
+from ai.features.battery_pipeline import BATTERY_MAX_METRICS
+from ai.reference import location_for_station
+from backend.config import settings
+
+# Battery health trend re-runs the scoring engine's own feature/baseline math
+# (ai/features/baselines.py, ai/engines/battery_health.py) against a
+# date-truncated copy of battery_daily_features - there's no precomputed
+# daily health-score history on disk, only the latest snapshot
+# (battery_health_scores.parquet). Every one of those functions anchors its
+# window to `daily_features["date"].max()`, so slicing the input to
+# `date <= as_of` before calling them is enough to reproduce "health as of
+# that day" without changing any pipeline code. Cheap at POC scale (~60
+# batteries x ~90 days), recomputed fresh on every request like everything
+# else in this module - see the module docstring.
+BATTERY_HEALTH_TREND_DAYS = 7
+
+# A battery with no telemetry rows in this many days counts as "offline" for
+# the fleet health distribution - distinct from OFFLINE_RATE_THRESHOLD below,
+# which is about a charger's *communication* status, not a stale battery.
+BATTERY_STALE_DAYS = 2
+
+# Above this fraction of OFFLINE readings in the latest scoring window, an
+# asset counts toward the Command Center's "Offline" KPI.
+OFFLINE_RATE_THRESHOLD = 0.05
+
+IMPACT_ORDER = {"High": 0, "Medium": 1, "Low": 2}
+
+ASSET_SUMMARY_COLUMNS = [
+    "asset_id",
+    "station_id",
+    "location",
+    "asset_type",
+    "operational_status",
+    "health_score",
+    "health_classification",
+    "anomaly_score",
+    "anomaly_severity",
+    "risk_score",
+    "risk_category",
+    "priority",
+    "likely_issue",
+    "prediction_window",
+    "scored_at",
+]
+
+
+# Small DERIVED results memoized on their source tables' mtimes.
+#
+# ai/datastore.py's load_processed_table() caches the parsed frame but hands
+# back a .copy() every call, deliberately, so a caller that adds a scratch
+# column cannot corrupt what is shared. That copy is cheap for a scoring
+# table and expensive for raw telemetry: charger_data is ~39MB and
+# battery_data ~37MB per copy.
+#
+# The problem is aggregators. One /dashboard/command-center request fans out
+# into functions that each independently derive something tiny from those big
+# tables - get_charger_status() (390 rows) was called 5x and
+# get_offline_battery_count() (one int) 3x, copying ~309MB of raw telemetry
+# per request to produce a few KB of output. That, not the steady-state
+# cache, is what pushed the container to a 939MB peak and an OOM kill.
+#
+# Memoizing the small RESULT keyed on the source tables' mtimes keeps the
+# same freshness guarantee load_processed_table() gives (the moment a reset
+# or a drift tick rewrites a table, its mtime changes and the next call
+# rebuilds) while collapsing those repeat derivations to one.
+_DERIVED_CACHE: dict[str, tuple] = {}
+
+
+def _table_mtime(table_name: str) -> float:
+    path = settings.processed_data_dir / f"{table_name}.parquet"
+    return path.stat().st_mtime if path.exists() else 0.0
+
+
+def _memoize_derived(key: str, source_tables: list[str], build):
+    stamp = tuple(_table_mtime(t) for t in source_tables)
+    cached = _DERIVED_CACHE.get(key)
+    if cached is not None and cached[0] == stamp:
+        return cached[1]
+    value = build()
+    _DERIVED_CACHE[key] = (stamp, value)
+    return value
+
+
+def _safe_load(table_name: str) -> pd.DataFrame:
+    try:
+        return load_processed_table(table_name)
+    except FileNotFoundError:
+        return pd.DataFrame()
+
+
+def _sanitize(value):
+    if value is None or isinstance(value, (list, dict)):
+        return value
+    if value is pd.NaT:
+        return None
+    if isinstance(value, pd.Timestamp):
+        return value.isoformat()
+    if isinstance(value, (datetime, date)):
+        return value.isoformat()
+    if isinstance(value, float):
+        return None if math.isnan(value) else value
+    if pd.isna(value):
+        return None
+    return value
+
+
+def _records(df: pd.DataFrame) -> list[dict]:
+    if df.empty:
+        return []
+    return [{k: _sanitize(v) for k, v in row.items()} for row in df.to_dict(orient="records")]
+
+
+def _split_semicolon(value: str | None) -> list[str]:
+    if not value:
+        return []
+    return [part.strip() for part in value.split(";") if part.strip()]
+
+
+def get_asset_overview() -> pd.DataFrame:
+    """One row per asset: master info + health + anomaly + risk, left-joined
+    on asset_master so an asset always appears even if a later stage hasn't
+    been run yet (e.g. before scripts/run_risk.py)."""
+    master = _safe_load("asset_master")
+    if master.empty:
+        return pd.DataFrame(columns=ASSET_SUMMARY_COLUMNS)
+
+    df = master[["asset_id", "station_id", "dock_id", "charger_id", "asset_type", "location", "operational_status"]].copy()
+
+    health = _safe_load("asset_health_scores")
+    if not health.empty:
+        df = df.merge(
+            health[["asset_id", "health_score", "classification"]].rename(
+                columns={"classification": "health_classification"}
+            ),
+            on="asset_id",
+            how="left",
+        )
+
+    anomaly = _safe_load("asset_anomaly_scores")
+    if not anomaly.empty:
+        df = df.merge(
+            anomaly[["asset_id", "anomaly_score", "severity"]].rename(columns={"severity": "anomaly_severity"}),
+            on="asset_id",
+            how="left",
+        )
+
+    risk = _safe_load("asset_predictive_risk")
+    if not risk.empty:
+        df = df.merge(
+            risk[
+                [
+                    "asset_id",
+                    "risk_score",
+                    "risk_category",
+                    "priority",
+                    "likely_issue",
+                    "likely_issue_code",
+                    "prediction_window",
+                    "scored_at",
+                ]
+            ],
+            on="asset_id",
+            how="left",
+        )
+
+    return df
+
+
+def list_assets(classification: str | None = None, risk_category: str | None = None) -> list[dict]:
+    df = get_asset_overview()
+    if df.empty:
+        return []
+    if classification and "health_classification" in df.columns:
+        df = df[df["health_classification"] == classification.upper()]
+    if risk_category and "risk_category" in df.columns:
+        df = df[df["risk_category"] == risk_category.upper()]
+
+    cols = [c for c in ASSET_SUMMARY_COLUMNS if c in df.columns]
+    return _records(df[cols])
+
+
+def get_asset_detail(asset_id: str) -> dict | None:
+    overview = get_asset_overview()
+    row = overview[overview["asset_id"] == asset_id]
+    if row.empty:
+        return None
+
+    cols = [c for c in ASSET_SUMMARY_COLUMNS if c in overview.columns]
+    detail = _records(row[cols])[0]
+
+    health = _safe_load("asset_health_scores")
+    h = health[health["asset_id"] == asset_id]
+    if not h.empty:
+        hrow = h.iloc[0]
+        detail["dimension_scores"] = {
+            "temperature": _sanitize(hrow.get("temperature_score")),
+            "charging": _sanitize(hrow.get("charging_score")),
+            "electrical": _sanitize(hrow.get("electrical_score")),
+            "connectivity": _sanitize(hrow.get("connectivity_score")),
+            "operational": _sanitize(hrow.get("operational_score")),
+        }
+    else:
+        detail["dimension_scores"] = None
+
+    anomaly = _safe_load("asset_anomaly_scores")
+    a = anomaly[anomaly["asset_id"] == asset_id]
+    detail["detected_signals"] = _split_semicolon(a.iloc[0]["detected_signals"]) if not a.empty else []
+
+    risk = _safe_load("asset_predictive_risk")
+    r = risk[risk["asset_id"] == asset_id]
+    detail["risk_note"] = _sanitize(r.iloc[0]["risk_note"]) if not r.empty else None
+    detail["scored_at"] = _sanitize(r.iloc[0]["scored_at"]) if not r.empty else None
+
+    recs = _safe_load("asset_recommendations")
+    rec = recs[recs["asset_id"] == asset_id]
+    if not rec.empty:
+        rrow = rec.iloc[0]
+        detail["sla"] = rrow.get("sla")
+        detail["business_impact"] = rrow.get("business_impact")
+        detail["suggested_checks"] = _split_semicolon(rrow.get("suggested_checks"))
+    else:
+        detail["sla"] = None
+        detail["business_impact"] = None
+        detail["suggested_checks"] = []
+
+    return detail
+
+
+def get_asset_telemetry(asset_id: str, days: int = 30) -> list[dict]:
+    daily = _safe_load("asset_daily_features")
+    if daily.empty:
+        return []
+    subset = daily[daily["asset_id"] == asset_id].sort_values("date")
+    if days:
+        subset = subset.tail(days)
+
+    cols = [
+        c
+        for c in [
+            "date",
+            "charger_temperature_mean",
+            "charging_duration_mean",
+            "output_current_mean",
+            "efficiency_mean",
+            "offline_rate",
+            "swap_success_rate",
+            "alert_count",
+        ]
+        if c in subset.columns
+    ]
+    return _records(subset[cols])
+
+
+def get_asset_events(asset_id: str, limit: int = 20) -> list[dict]:
+    master = _safe_load("asset_master")
+    row = master[master["asset_id"] == asset_id]
+    if row.empty:
+        return []
+    dock_id = row.iloc[0]["dock_id"]
+    station_id = row.iloc[0]["station_id"]
+
+    events: list[dict] = []
+
+    # dock_id is only unique WITHIN a station (see build_asset_master()'s
+    # docstring in ai/ingestion/pipeline.py) - every filter below matches on
+    # (station_id, dock_id) together, or a multi-station fleet where two
+    # stations both have a "D01" would pull the wrong station's events.
+    charger = _safe_load("charger_data")
+    if not charger.empty:
+        faults = charger[
+            (charger["station_id"] == station_id) & (charger["dock_id"] == dock_id) & charger["fault_code"].notna()
+        ]
+        for _, r in faults.iterrows():
+            events.append(
+                {
+                    "timestamp": _sanitize(r["timestamp"]),
+                    "category": "CHARGER_FAULT",
+                    "severity": None,
+                    "description": f"Fault code {r['fault_code']}",
+                }
+            )
+
+    battery = _safe_load("battery_data")
+    if not battery.empty:
+        bfaults = battery[
+            (battery["station_id"] == station_id)
+            & (battery["dock_id"] == dock_id)
+            & battery["bms_fault_code"].notna()
+        ]
+        for _, r in bfaults.iterrows():
+            events.append(
+                {
+                    "timestamp": _sanitize(r["timestamp"]),
+                    "category": "BMS_FAULT",
+                    "severity": None,
+                    "description": f"BMS fault {r['bms_fault_code']}",
+                }
+            )
+
+    peripheral = _safe_load("peripheral_data")
+    if not peripheral.empty:
+        alerts = peripheral[
+            (peripheral["station_id"] == station_id)
+            & (peripheral["dock_id"] == dock_id)
+            & (peripheral["peripheral_type"] == "ALERT")
+        ]
+        for _, r in alerts.iterrows():
+            events.append(
+                {
+                    "timestamp": _sanitize(r["timestamp"]),
+                    "category": "ALERT",
+                    "severity": r.get("severity"),
+                    "description": r.get("description") or r.get("event_code"),
+                }
+            )
+
+    swaps = _safe_load("swap_records")
+    if not swaps.empty:
+        failed = swaps[
+            (swaps["station_id"] == station_id)
+            & ((swaps["accepted_dock_id"] == dock_id) | (swaps["released_dock_id"] == dock_id))
+            & (swaps["swap_status"] == "FAILED")
+        ]
+        for _, r in failed.iterrows():
+            events.append(
+                {
+                    "timestamp": _sanitize(r["timestamp_start"]),
+                    "category": "SWAP_FAILURE",
+                    "severity": None,
+                    "description": r.get("failure_reason") or "Swap failed",
+                }
+            )
+
+    events.sort(key=lambda e: e["timestamp"] or "", reverse=True)
+    return events[:limit]
+
+
+def get_operations_summary() -> dict:
+    overview = get_asset_overview()
+    scoring_features = _safe_load("asset_scoring_features")
+    actions = list_all_field_actions()
+
+    total = len(overview)
+    healthy = int((overview.get("health_classification") == "HEALTHY").sum()) if not overview.empty else 0
+    at_risk = int((overview.get("health_classification") == "AT_RISK").sum()) if not overview.empty else 0
+    critical = int((overview.get("health_classification") == "CRITICAL").sum()) if not overview.empty else 0
+    predicted_risk = (
+        int(overview["risk_category"].isin(["HIGH", "CRITICAL"]).sum())
+        if "risk_category" in overview.columns
+        else 0
+    )
+
+    offline = 0
+    if not scoring_features.empty and "offline_rate" in scoring_features.columns:
+        offline = int((scoring_features["offline_rate"].fillna(0) > OFFLINE_RATE_THRESHOLD).sum())
+
+    return {
+        "total_assets": total,
+        "healthy": healthy,
+        "at_risk": at_risk,
+        "critical": critical,
+        "predicted_risk": predicted_risk,
+        "active_incidents": len(actions),
+        "offline": offline,
+    }
+
+
+def get_risk_list(sort_by: str = "risk", order: str = "desc") -> list[dict]:
+    recs = _safe_load("asset_recommendations")
+    if recs.empty:
+        return []
+
+    overview = get_asset_overview()
+    df = recs.merge(overview[["asset_id", "location"]], on="asset_id", how="left")
+
+    ascending = order == "asc"
+    if sort_by == "risk":
+        df = df.sort_values("risk_score", ascending=ascending)
+    elif sort_by == "impact":
+        df = df.assign(_impact_rank=df["business_impact"].map(IMPACT_ORDER).fillna(99))
+        df = df.sort_values("_impact_rank", ascending=ascending)
+    elif sort_by == "priority":
+        df = df.sort_values("priority", ascending=ascending)
+    elif sort_by == "location":
+        df = df.sort_values("location", ascending=ascending)
+    else:
+        raise ValueError(f"Invalid sort_by: {sort_by}")
+
+    cols = [
+        "asset_id",
+        "location",
+        "risk_score",
+        "risk_category",
+        "likely_issue",
+        "business_impact",
+        "priority",
+        "scored_at",
+    ]
+    return _records(df[cols])
+
+
+def get_recommendations(priority: str | None = None) -> list[dict]:
+    recs = _safe_load("asset_recommendations")
+    if recs.empty:
+        return []
+    if priority:
+        recs = recs[recs["priority"] == priority.upper()]
+
+    cols = ["asset_id", "priority", "sla", "business_impact", "likely_issue", "suggested_checks", "risk_score", "risk_category"]
+    records = _records(recs[cols])
+    for record in records:
+        record["suggested_checks"] = _split_semicolon(record["suggested_checks"])
+    return records
+
+
+def create_field_action_for_asset(asset_id: str) -> dict:
+    recs = _safe_load("asset_recommendations")
+    row = recs[recs["asset_id"] == asset_id]
+    if row.empty:
+        raise ValueError(
+            f"No recommendation found for asset_id={asset_id}. "
+            "Run the scoring pipeline (steps 3-5) first, or check the asset_id is correct."
+        )
+    rec = _records(row)[0]
+    action = create_field_action(rec, settings.processed_data_dir)
+    action["suggested_checks"] = _split_semicolon(action["suggested_checks"])
+    return action
+
+
+def list_all_field_actions() -> list[dict]:
+    df = list_field_actions(settings.processed_data_dir)
+    if df.empty:
+        return []
+    records = _records(df)
+    for record in records:
+        record["suggested_checks"] = _split_semicolon(record["suggested_checks"])
+    return records
+
+
+def list_asset_ids() -> list[str]:
+    overview = get_asset_overview()
+    if overview.empty:
+        return []
+    return overview["asset_id"].tolist()
+
+
+def get_copilot_context(question: str, asset_ids: list[str] | None) -> dict:
+    """
+    Structured data for the Copilot to explain — never a natural-language
+    answer (see ai/copilot/llm.py). `asset_ids`: empty/None -> network-wide
+    scope; one id -> single-asset detail; 2+ -> side-by-side comparison
+    (covers the "Compare QIS-128 and QIS-214" style question in §11).
+    """
+    asset_ids = asset_ids or []
+
+    if len(asset_ids) == 1:
+        detail = get_asset_detail(asset_ids[0])
+        if detail is None:
+            return {"error": f"Unknown asset_id: {asset_ids[0]}"}
+        return {"scope": "asset", "asset": detail}
+
+    if len(asset_ids) >= 2:
+        details = {aid: get_asset_detail(aid) for aid in asset_ids}
+        found = {aid: d for aid, d in details.items() if d is not None}
+        missing = [aid for aid, d in details.items() if d is None]
+        result: dict = {"scope": "compare", "assets": found}
+        if missing:
+            result["unknown_asset_ids"] = missing
+        return result
+
+    summary = get_operations_summary()
+    top_at_risk = get_risk_list(sort_by="risk", order="desc")[:5]
+    return {"scope": "network", "summary": summary, "top_at_risk": top_at_risk}
+
+
+# ---------------------------------------------------------------------------
+# Battery-level (ai/engines/battery_*.py) — a separate pipeline keyed on
+# battery_id rather than the dock-level asset_id above. Same read-fresh,
+# no-caching design as everything else in this module.
+# ---------------------------------------------------------------------------
+
+BATTERY_SUMMARY_COLUMNS = [
+    "battery_id",
+    "health_score",
+    "health_classification",
+    "anomaly_score",
+    "anomaly_severity",
+    "risk_score",
+    "risk_category",
+    "priority",
+    "likely_issue",
+    "prediction_window",
+    "scored_at",
+]
+
+
+def get_battery_overview() -> pd.DataFrame:
+    health = _safe_load("battery_health_scores")
+    if health.empty:
+        return pd.DataFrame(columns=BATTERY_SUMMARY_COLUMNS)
+
+    df = health[["battery_id", "health_score", "classification"]].rename(
+        columns={"classification": "health_classification"}
+    )
+
+    anomaly = _safe_load("battery_anomaly_scores")
+    if not anomaly.empty:
+        df = df.merge(
+            anomaly[["battery_id", "anomaly_score", "severity"]].rename(columns={"severity": "anomaly_severity"}),
+            on="battery_id",
+            how="left",
+        )
+
+    risk = _safe_load("battery_predictive_risk")
+    if not risk.empty:
+        df = df.merge(
+            risk[
+                ["battery_id", "risk_score", "risk_category", "priority", "likely_issue", "prediction_window", "scored_at"]
+            ],
+            on="battery_id",
+            how="left",
+        )
+
+    return df
+
+
+def list_batteries(classification: str | None = None, risk_category: str | None = None) -> list[dict]:
+    df = get_battery_overview()
+    if df.empty:
+        return []
+    if classification and "health_classification" in df.columns:
+        df = df[df["health_classification"] == classification.upper()]
+    if risk_category and "risk_category" in df.columns:
+        df = df[df["risk_category"] == risk_category.upper()]
+
+    cols = [c for c in BATTERY_SUMMARY_COLUMNS if c in df.columns]
+    return _records(df[cols])
+
+
+def get_battery_detail(battery_id: str) -> dict | None:
+    overview = get_battery_overview()
+    row = overview[overview["battery_id"] == battery_id]
+    if row.empty:
+        return None
+
+    cols = [c for c in BATTERY_SUMMARY_COLUMNS if c in overview.columns]
+    detail = _records(row[cols])[0]
+
+    health = _safe_load("battery_health_scores")
+    h = health[health["battery_id"] == battery_id]
+    if not h.empty:
+        hrow = h.iloc[0]
+        detail["dimension_scores"] = {
+            "thermal": _sanitize(hrow.get("thermal_score")),
+            "cell_balance": _sanitize(hrow.get("cell_balance_score")),
+            "capacity": _sanitize(hrow.get("capacity_score")),
+            "charging_electrical": _sanitize(hrow.get("charging_electrical_score")),
+            "operational": _sanitize(hrow.get("operational_score")),
+        }
+    else:
+        detail["dimension_scores"] = None
+
+    anomaly = _safe_load("battery_anomaly_scores")
+    a = anomaly[anomaly["battery_id"] == battery_id]
+    detail["detected_signals"] = _split_semicolon(a.iloc[0]["detected_signals"]) if not a.empty else []
+
+    risk = _safe_load("battery_predictive_risk")
+    r = risk[risk["battery_id"] == battery_id]
+    detail["risk_note"] = _sanitize(r.iloc[0]["risk_note"]) if not r.empty else None
+    detail["scored_at"] = _sanitize(r.iloc[0]["scored_at"]) if not r.empty else None
+
+    recs = _safe_load("battery_recommendations")
+    rec = recs[recs["battery_id"] == battery_id]
+    if not rec.empty:
+        rrow = rec.iloc[0]
+        detail["sla"] = rrow.get("sla")
+        detail["business_impact"] = rrow.get("business_impact")
+        detail["suggested_checks"] = _split_semicolon(rrow.get("suggested_checks"))
+    else:
+        detail["sla"] = None
+        detail["business_impact"] = None
+        detail["suggested_checks"] = []
+
+    return detail
+
+
+def get_battery_telemetry(battery_id: str, days: int = 30) -> list[dict]:
+    """Battery equivalent of get_asset_telemetry() above - backs the
+    Asset-360-style trend chart for a single battery (e.g. BAT00994). Filters
+    on `asset_id`, not `battery_id` - battery_daily_features keeps that
+    column name for every battery row (see
+    ai/features/battery_engineering.py's module docstring) so the shared
+    baseline/scoring-window math in ai/features/baselines.py works unchanged
+    across every asset type."""
+    daily = _safe_load("battery_daily_features")
+    if daily.empty:
+        return []
+    subset = daily[daily["asset_id"] == battery_id].sort_values("date")
+    if days:
+        subset = subset.tail(days)
+
+    cols = [
+        c
+        for c in [
+            "date",
+            "battery_temperature_mean",
+            "charging_duration_mean",
+            "efficiency_mean",
+            "output_current_std",
+            "soh_mean",
+            "cell_voltage_delta_mean",
+            "swap_success_rate",
+        ]
+        if c in subset.columns
+    ]
+    return _records(subset[cols])
+
+
+def get_battery_risk_list(sort_by: str = "risk", order: str = "desc") -> list[dict]:
+    """'Top At Risk Batteries' — same BatterySummary shape as list_batteries(),
+    just sorted for the risk-ranked table view. business_impact is pulled in
+    only to drive the 'impact' sort and dropped again before returning, so
+    the output matches the BatterySummary response model exactly."""
+    overview = get_battery_overview()
+    if overview.empty:
+        return []
+
+    recs = _safe_load("battery_recommendations")
+    df = (
+        overview.merge(recs[["battery_id", "business_impact"]], on="battery_id", how="left")
+        if not recs.empty
+        else overview.assign(business_impact=None)
+    )
+
+    ascending = order == "asc"
+    if sort_by == "risk":
+        df = df.sort_values("risk_score", ascending=ascending)
+    elif sort_by == "impact":
+        df = df.assign(_impact_rank=df["business_impact"].map(IMPACT_ORDER).fillna(99))
+        df = df.sort_values("_impact_rank", ascending=ascending)
+    elif sort_by == "priority":
+        df = df.sort_values("priority", ascending=ascending)
+    else:
+        raise ValueError(f"Invalid sort_by: {sort_by}")
+
+    cols = [c for c in BATTERY_SUMMARY_COLUMNS if c in df.columns]
+    return _records(df[cols])
+
+
+# ---------------------------------------------------------------------------
+# Fleet-wide: stations, chargers, battery health summary, cross-fleet alerts
+# and failure-reason breakdown. Each is its own real resource (not just a
+# dashboard-only computation) so a future dedicated Stations/Chargers/Alerts
+# screen can call the same function a Command Center aggregator would.
+# ---------------------------------------------------------------------------
+
+
+CHARGER_FAULT_WINDOW_HOURS = 2  # "currently faulty" = a fault in this recent a window
+
+
+def get_charger_status() -> pd.DataFrame:
+    """Memoized wrapper - see _memoize_derived(). Returns a copy so a caller
+    that mutates the frame cannot corrupt the shared one; at 390 rows that
+    copy is free, unlike the ~39MB charger_data copy it avoids."""
+    return _memoize_derived(
+        "charger_status", ["station_dock_master", "charger_data"], _build_charger_status
+    ).copy()
+
+
+def _build_charger_status() -> pd.DataFrame:
+    """
+    Status for every REGISTERED charger (station_dock_master), not just the
+    ones that happen to have telemetry - a charger with zero readings ever
+    (see D13/14/15 in the sample data) is offline, not absent from the
+    count. online = most recent reading's communication_status, False if the
+    charger has never reported at all. faulty = any fault_code within the
+    last CHARGER_FAULT_WINDOW_HOURS (fault_code is a point-in-time flag, not
+    a persistent state, so "latest reading only" undercounts - it's ~always
+    False by the next reading - while a full 24h window overcounts against
+    what a status KPI should mean; 2h is a reasonable "currently an issue"
+    window, tuned against this dataset's actual fault frequency).
+    """
+    roster = _safe_load("station_dock_master")
+    if roster.empty:
+        return pd.DataFrame(columns=["charger_id", "dock_id", "station_id", "online", "faulty", "last_seen"])
+    roster = roster[["charger_id", "dock_id", "station_id"]].drop_duplicates()
+
+    charger_data = _safe_load("charger_data")
+    if charger_data.empty:
+        df = roster.copy()
+        df["online"] = False
+        df["faulty"] = False
+        df["last_seen"] = None
+        return df
+
+    # charger_id is only unique WITHIN a station (see _add_asset_id()'s
+    # docstring in ai/features/engineering.py) - every groupby/merge below
+    # keys on (station_id, charger_id) together, or a multi-station fleet
+    # where two stations both have a "CHG01" would blend their telemetry.
+    max_ts = charger_data["timestamp"].max()
+    recent = charger_data[charger_data["timestamp"] >= max_ts - pd.Timedelta(hours=CHARGER_FAULT_WINDOW_HOURS)]
+    faulty_by_charger = (
+        recent.groupby(["station_id", "charger_id"])["fault_code"]
+        .apply(lambda s: bool(s.notna().any()))
+        .rename("faulty")
+        .reset_index()
+    )
+
+    latest_idx = charger_data.groupby(["station_id", "charger_id"])["timestamp"].idxmax()
+    latest = charger_data.loc[latest_idx, ["station_id", "charger_id", "communication_status", "timestamp"]]
+
+    df = roster.merge(latest, on=["station_id", "charger_id"], how="left")
+    df["online"] = df["communication_status"] == "ONLINE"  # NaN (never reported) -> False, correctly
+    df = df.merge(faulty_by_charger, on=["station_id", "charger_id"], how="left")
+    df["faulty"] = df["faulty"].fillna(False).astype(bool)
+    df["last_seen"] = df["timestamp"].apply(_sanitize)
+    return df[["charger_id", "dock_id", "station_id", "online", "faulty", "last_seen"]]
+
+
+def list_chargers() -> list[dict]:
+    """Raw comms/fault state per registered charger, PLUS that charger's own
+    predictive score (ai/engines/charger_*.py) so a consumer does not have to
+    call /chargers/scores separately and join.
+
+    `charger_uid` is included because `charger_id` alone repeats across
+    stations - it is the key /chargers/{charger_uid} expects for drill-down.
+    Chargers that have never reported carry null score fields (see
+    get_charger_scores_overview()'s note): they are offline, not absent."""
+    status = get_charger_status()
+    if status.empty:
+        return []
+
+    scores = get_charger_scores_overview()
+    if scores.empty:
+        return _records(status)
+
+    score_cols = [
+        c
+        for c in CHARGER_SCORE_COLUMNS
+        if c not in ("charger_id", "station_id", "dock_id", "online", "faulty")
+    ]
+    df = status.merge(
+        scores[["station_id", "charger_id", *score_cols]],
+        on=["station_id", "charger_id"],
+        how="left",
+    )
+    return _records(df)
+
+
+def get_chargers_summary() -> dict:
+    status = get_charger_status()
+    total = len(status)
+    online = int(status["online"].sum()) if total else 0
+    faulty = int(status["faulty"].sum()) if total else 0
+    return {"total": total, "online": online, "offline": total - online, "faulty": faulty}
+
+
+def get_stations_overview() -> list[dict]:
+    """One row per station: dock/charger counts and a rollup of that
+    station's dock health/risk classifications."""
+    sdm = _safe_load("station_dock_master")
+    if sdm.empty:
+        return []
+
+    asset_master = _safe_load("asset_master")
+    dock_health = _safe_load("asset_health_scores")
+    dock_risk = _safe_load("asset_predictive_risk")
+    charger_status = get_charger_status()
+
+    # dock_id/charger_id are only unique WITHIN a station - see
+    # _add_asset_id()'s docstring in ai/features/engineering.py - so every
+    # join below keys on (station_id, dock_id)/(station_id, charger_id)
+    # together, not the bare dock_id/charger_id alone.
+    df = sdm.merge(asset_master[["asset_id", "station_id", "dock_id"]], on=["station_id", "dock_id"], how="left")
+    if not dock_health.empty:
+        df = df.merge(
+            dock_health[["asset_id", "health_score", "classification"]], on="asset_id", how="left"
+        )
+    if not dock_risk.empty:
+        df = df.merge(dock_risk[["asset_id", "risk_category"]], on="asset_id", how="left")
+    if not charger_status.empty:
+        df = df.merge(
+            charger_status[["station_id", "charger_id", "online"]], on=["station_id", "charger_id"], how="left"
+        )
+
+    records = []
+    for station_id, group in df.groupby("station_id"):
+        online_col = group["online"] if "online" in group.columns else pd.Series(dtype=bool)
+        classification = group["classification"] if "classification" in group.columns else pd.Series(dtype=object)
+        risk_category = group["risk_category"] if "risk_category" in group.columns else pd.Series(dtype=object)
+        health_score = group["health_score"] if "health_score" in group.columns else pd.Series(dtype=float)
+
+        # NOTE: don't use `~online_col` here - after a merge, a bool column
+        # touched by NaN can end up object-dtype, and `~` on object-dtype
+        # Python bools does bitwise NOT (~True == -2), not logical negation.
+        # Arithmetic (len - count) sidesteps the dtype pitfall entirely.
+        online_count = int(online_col.fillna(False).astype(bool).sum())
+
+        records.append(
+            {
+                "station_id": station_id,
+                "location": location_for_station(station_id),
+                "dock_count": len(group),
+                "chargers_online": online_count,
+                "chargers_offline": len(group) - online_count,
+                "online": online_count > 0,
+                "avg_health_score": round(float(health_score.mean()), 1) if health_score.notna().any() else None,
+                "healthy_docks": int((classification == "HEALTHY").sum()),
+                "watch_docks": int((classification == "WATCH").sum()),
+                "at_risk_docks": int(classification.isin(["AT_RISK", "CRITICAL"]).sum()),
+                "critical_docks": int((classification == "CRITICAL").sum()),
+                "high_risk_docks": int(risk_category.isin(["HIGH", "CRITICAL"]).sum()),
+            }
+        )
+
+    # Attach the station's OWN predictive score (ai/engines/station_*.py) to
+    # each physical rollup row, so a consumer rendering the station list does
+    # not have to call /stations/scores separately and join.
+    #
+    # Note the two health numbers on this row are different things and both
+    # are intentional: `avg_health_score` is the MEAN of that station's docks'
+    # scores (a rollup of its parts), while `health_score` is the station
+    # engine's own score for the station as a single asset (throughput,
+    # charging, environment, reliability). They will not match, and neither is
+    # derived from the other.
+    scores = get_station_scores_overview()
+    if not scores.empty:
+        score_cols = [c for c in STATION_SCORE_COLUMNS if c not in ("station_id", "location")]
+        by_station = {r["station_id"]: r for r in _records(scores[["station_id", *score_cols]])}
+        for rec in records:
+            rec.update({c: None for c in score_cols})
+            rec.update(by_station.get(rec["station_id"], {}))
+            rec.pop("station_id_dup", None)
+    else:
+        for rec in records:
+            rec.update({c: None for c in STATION_SCORE_COLUMNS if c not in ("station_id", "location")})
+
+    return records
+
+
+def get_stations_summary() -> dict:
+    stations = get_stations_overview()
+    total = len(stations)
+    online = sum(1 for s in stations if s["online"])
+    return {"total": total, "online": online, "offline": total - online}
+
+
+# ---------------------------------------------------------------------------
+# Station-level (ai/engines/station_*.py) — a real, independently-scored
+# pipeline keyed on station_id, same shape as the battery-level section
+# above. Distinct from get_stations_overview()/get_stations_summary() above,
+# which describe the station's physical dock/charger rollup, not its own
+# predictive score - see ai/features/station_engineering.py for what feeds
+# this (station-wide swap throughput/charging telemetry + HVAC/DOOR
+# peripheral signal no other engine consumes).
+# ---------------------------------------------------------------------------
+
+STATION_SCORE_COLUMNS = [
+    "station_id",
+    "location",
+    "health_score",
+    "health_classification",
+    "anomaly_score",
+    "anomaly_severity",
+    "risk_score",
+    "risk_category",
+    "priority",
+    "likely_issue",
+    "prediction_window",
+    "scored_at",
+]
+
+
+def get_station_scores_overview() -> pd.DataFrame:
+    health = _safe_load("station_health_scores")
+    if health.empty:
+        return pd.DataFrame(columns=STATION_SCORE_COLUMNS)
+
+    df = health[["station_id", "health_score", "classification"]].rename(
+        columns={"classification": "health_classification"}
+    )
+    df["location"] = df["station_id"].map(location_for_station)
+
+    anomaly = _safe_load("station_anomaly_scores")
+    if not anomaly.empty:
+        df = df.merge(
+            anomaly[["station_id", "anomaly_score", "severity"]].rename(columns={"severity": "anomaly_severity"}),
+            on="station_id",
+            how="left",
+        )
+
+    risk = _safe_load("station_predictive_risk")
+    if not risk.empty:
+        df = df.merge(
+            risk[
+                ["station_id", "risk_score", "risk_category", "priority", "likely_issue", "prediction_window", "scored_at"]
+            ],
+            on="station_id",
+            how="left",
+        )
+
+    return df
+
+
+def list_station_scores() -> list[dict]:
+    df = get_station_scores_overview()
+    if df.empty:
+        return []
+    cols = [c for c in STATION_SCORE_COLUMNS if c in df.columns]
+    return _records(df[cols])
+
+
+def get_station_detail(station_id: str) -> dict | None:
+    overview = get_station_scores_overview()
+    row = overview[overview["station_id"] == station_id]
+    if row.empty:
+        return None
+
+    cols = [c for c in STATION_SCORE_COLUMNS if c in overview.columns]
+    detail = _records(row[cols])[0]
+
+    health = _safe_load("station_health_scores")
+    h = health[health["station_id"] == station_id]
+    if not h.empty:
+        hrow = h.iloc[0]
+        detail["dimension_scores"] = {
+            "throughput": _sanitize(hrow.get("throughput_score")),
+            "charging": _sanitize(hrow.get("charging_score")),
+            "environment": _sanitize(hrow.get("environment_score")),
+            "reliability": _sanitize(hrow.get("reliability_score")),
+        }
+    else:
+        detail["dimension_scores"] = None
+
+    anomaly = _safe_load("station_anomaly_scores")
+    a = anomaly[anomaly["station_id"] == station_id]
+    detail["detected_signals"] = _split_semicolon(a.iloc[0]["detected_signals"]) if not a.empty else []
+
+    risk = _safe_load("station_predictive_risk")
+    r = risk[risk["station_id"] == station_id]
+    detail["risk_note"] = _sanitize(r.iloc[0]["risk_note"]) if not r.empty else None
+    detail["scored_at"] = _sanitize(r.iloc[0]["scored_at"]) if not r.empty else None
+
+    recs = _safe_load("station_recommendations")
+    rec = recs[recs["station_id"] == station_id]
+    if not rec.empty:
+        rrow = rec.iloc[0]
+        detail["sla"] = rrow.get("sla")
+        detail["business_impact"] = rrow.get("business_impact")
+        detail["suggested_checks"] = _split_semicolon(rrow.get("suggested_checks"))
+    else:
+        detail["sla"] = None
+        detail["business_impact"] = None
+        detail["suggested_checks"] = []
+
+    return detail
+
+
+def get_station_risk_list(sort_by: str = "risk", order: str = "desc") -> list[dict]:
+    overview = get_station_scores_overview()
+    if overview.empty:
+        return []
+
+    recs = _safe_load("station_recommendations")
+    df = (
+        overview.merge(recs[["station_id", "business_impact"]], on="station_id", how="left")
+        if not recs.empty
+        else overview.assign(business_impact=None)
+    )
+
+    ascending = order == "asc"
+    if sort_by == "risk":
+        df = df.sort_values("risk_score", ascending=ascending)
+    elif sort_by == "impact":
+        df = df.assign(_impact_rank=df["business_impact"].map(IMPACT_ORDER).fillna(99))
+        df = df.sort_values("_impact_rank", ascending=ascending)
+    elif sort_by == "priority":
+        df = df.sort_values("priority", ascending=ascending)
+    else:
+        raise ValueError(f"Invalid sort_by: {sort_by}")
+
+    cols = [c for c in STATION_SCORE_COLUMNS if c in df.columns]
+    return _records(df[cols])
+
+
+def get_offline_battery_count(stale_days: int = BATTERY_STALE_DAYS) -> int:
+    """A battery with no telemetry in `stale_days` isn't necessarily
+    faulty - it may just be out on a vehicle, off the monitored network -
+    but from the fleet's point of view it's not currently observable.
+
+    Memoized (see _memoize_derived()) - it returns a single int but derives
+    it from the ~37MB battery_data table, and the dashboard aggregator asks
+    for it several times per request."""
+    return _memoize_derived(
+        f"offline_battery_count:{stale_days}",
+        ["battery_data"],
+        lambda: _build_offline_battery_count(stale_days),
+    )
+
+
+def _build_offline_battery_count(stale_days: int) -> int:
+    battery_data = _safe_load("battery_data")
+    if battery_data.empty:
+        return 0
+    max_ts = battery_data["timestamp"].max()
+    cutoff = max_ts - pd.Timedelta(days=stale_days)
+    last_seen = battery_data.groupby("battery_id")["timestamp"].max()
+    return int((last_seen < cutoff).sum())
+
+
+def get_battery_fleet_summary() -> dict:
+    """Overall Health Score + Asset Health Distribution, both computed at
+    battery granularity - matches a dashboard whose 'Total Assets' count
+    equals the battery count, not the dock count."""
+    health = _safe_load("battery_health_scores")
+    risk = _safe_load("battery_predictive_risk")
+
+    if health.empty:
+        return {
+            "overall_health_score": None,
+            "overall_health_classification": None,
+            "total": 0,
+            "healthy": 0,
+            "watch": 0,
+            "at_risk": 0,
+            "critical": 0,
+            "offline": 0,
+            "high_risk_count": 0,
+            "predicted_failure_count": 0,
+        }
+
+    overall_score = round(float(health["health_score"].mean()), 1)
+    counts = health["classification"].value_counts().to_dict()
+    risk_counts = risk["risk_category"].value_counts().to_dict() if not risk.empty else {}
+
+    return {
+        "overall_health_score": overall_score,
+        "overall_health_classification": classify_health(overall_score),
+        "total": len(health),
+        "healthy": counts.get("HEALTHY", 0),
+        "watch": counts.get("WATCH", 0),
+        "at_risk": counts.get("AT_RISK", 0),
+        "critical": counts.get("CRITICAL", 0),
+        "offline": get_offline_battery_count(),
+        # "High risk" = flagged for attention soon; "predicted failures" is
+        # the more severe subset - both derived from the same risk_category
+        # field, not a separate maintenance/failure-log data source (we
+        # don't have one - see the AI Risk Summary "maintenance_due" gap).
+        "high_risk_count": risk_counts.get("HIGH", 0) + risk_counts.get("CRITICAL", 0),
+        "predicted_failure_count": risk_counts.get("CRITICAL", 0),
+    }
+
+
+def _distribution_bucket(count: int, total: int) -> dict:
+    return {"count": count, "percent": round(count / total * 100, 1) if total else 0.0}
+
+
+def _current_scored_at() -> str | None:
+    """"As of" timestamp for the pooled dashboard tiles
+    (get_fleet_health_distribution()/get_fleet_risk_summary()) - the most
+    recent scored_at across the three predictive-risk tables. In practice
+    all three are written by the same /demo/reset (or /demo/inject) run and
+    so share one timestamp; taking the max is just a defensive fallback for
+    the case where only some of the three have been (re)scored."""
+    candidates = []
+    for table in ("asset_predictive_risk", "battery_predictive_risk", "station_predictive_risk"):
+        df = _safe_load(table)
+        if not df.empty and "scored_at" in df.columns and df["scored_at"].notna().any():
+            candidates.append(df["scored_at"].max())
+    return _sanitize(max(candidates)) if candidates else None
+
+
+def _health_bucket(classification: str | None) -> str:
+    """Collapse a health engine's 4-way HEALTHY/WATCH/AT_RISK/CRITICAL
+    classification (or None, if unscored) into the dashboard's 3-band
+    Healthy/Warning/Critical grouping. None counts as Warning - unscored
+    isn't Healthy, and naming it Critical would be false precision."""
+    if classification == "HEALTHY":
+        return "healthy"
+    if classification == "CRITICAL":
+        return "critical"
+    return "warning"
+
+
+def get_battery_health_distribution() -> dict:
+    """Battery-granularity slice of the 'Asset Health Distribution' donut -
+    3 health buckets (Healthy/Warning/Critical) plus Offline as a 4th slice.
+    WARNING merges the health engine's WATCH (75-89) and AT_RISK (50-74)
+    classifications into the mockup's single "Warning (40-70)" band - the
+    engine's own 4-way split (see classify_health()) remains the source of
+    truth for anything that needs the finer distinction (e.g. list_batteries
+    ?classification=WATCH). One of three per-asset-type inputs to
+    get_fleet_health_distribution(), which is what the dashboard actually
+    calls - see that function's docstring for why battery alone isn't the
+    whole fleet."""
+    fleet = get_battery_fleet_summary()
+    total = fleet["total"]
+    warning = fleet["watch"] + fleet["at_risk"]
+
+    return {
+        "total": total,
+        "healthy": _distribution_bucket(fleet["healthy"], total),
+        "warning": _distribution_bucket(warning, total),
+        "critical": _distribution_bucket(fleet["critical"], total),
+        "offline": _distribution_bucket(fleet["offline"], total),
+    }
+
+
+# Shared across every asset type's maintenance_due estimate - see
+# _battery_risk_counts() below for why this exists at all.
+MAINTENANCE_DUE_NOTE = (
+    "Approximated from WATCH-classified batteries/chargers and stations with a "
+    "WATCH-classified dock - no maintenance-schedule data source exists for any "
+    "asset type in the sample data."
+)
+
+
+def _battery_risk_counts() -> dict:
+    """Raw high_risk/maintenance_due/predicted_failures bucket counts at
+    battery granularity - the plain-count shape shared by every asset type,
+    consumed both by get_battery_risk_summary() (battery-only, wraps these
+    with the `note`/`window` fields a top-level AIRiskSummary needs) and by
+    get_fleet_risk_summary()'s by_asset_type breakdown (plain, no notes).
+
+    high_risk_assets/predicted_failures come from battery_predictive_risk's
+    risk_category (HIGH+CRITICAL, and CRITICAL alone). maintenance_due has
+    NO real backing data - there's no maintenance-schedule source anywhere
+    in the sample CSVs (station_dock_master, peripheral_data, asset_master
+    all lack one) - so it's approximated as the count of WATCH-classified
+    batteries (health 75-89: not failing, but trending down enough to
+    warrant a scheduled check). See MAINTENANCE_DUE_NOTE."""
+    fleet = get_battery_fleet_summary()
+    total = fleet["total"]
+    return {
+        "total": total,
+        "high_risk_assets": _distribution_bucket(fleet["high_risk_count"], total),
+        "maintenance_due": _distribution_bucket(fleet["watch"], total),
+        "predicted_failures": _distribution_bucket(fleet["predicted_failure_count"], total),
+    }
+
+
+def get_battery_risk_summary() -> dict:
+    """Battery-granularity slice of the 'AI Risk Summary' tile - see
+    get_fleet_risk_summary() for the version pooled across every asset
+    type, which is what the dashboard actually calls."""
+    counts = _battery_risk_counts()
+    return {
+        "total": counts["total"],
+        "window": "next_24h",
+        "high_risk_assets": {**counts["high_risk_assets"], "note": None},
+        "maintenance_due": {**counts["maintenance_due"], "note": MAINTENANCE_DUE_NOTE},
+        "predicted_failures": {**counts["predicted_failures"], "note": None},
+    }
+
+
+def get_battery_health_trend(days: int = BATTERY_HEALTH_TREND_DAYS) -> list[dict]:
+    """Dashboard 'Battery Health Trend (Overall)' line chart - % of batteries
+    Healthy/Warning/Critical for each of the last `days` calendar days. See
+    the module-level note above for how this reruns the scoring engine
+    per day rather than reading precomputed history."""
+    daily = _safe_load("battery_daily_features")
+    if daily.empty:
+        return []
+
+    dates = sorted(daily["date"].unique())
+    trend: list[dict] = []
+
+    for as_of in dates[-days:]:
+        window_df = daily[daily["date"] <= as_of]
+        baselines = compute_baselines(window_df, metrics=BATTERY_BASELINE_METRICS)
+        if baselines.empty:
+            continue
+
+        latest_window = compute_latest_window(
+            window_df, metrics=BATTERY_BASELINE_METRICS, max_metrics=BATTERY_MAX_METRICS
+        )
+        trends = compute_trends(window_df, metrics=TREND_METRICS)
+        scoring_features = latest_window.merge(trends, on="asset_id", how="left")
+
+        health = compute_battery_health_scores(scoring_features, baselines)
+        if health.empty:
+            continue
+
+        counts = health["classification"].value_counts()
+        total = len(health)
+        healthy = int(counts.get("HEALTHY", 0))
+        warning = int(counts.get("WATCH", 0) + counts.get("AT_RISK", 0))
+        critical = int(counts.get("CRITICAL", 0))
+
+        trend.append(
+            {
+                "date": _sanitize(pd.Timestamp(as_of).date()),
+                "total": total,
+                "healthy_count": healthy,
+                "healthy_percent": round(healthy / total * 100, 1) if total else None,
+                "warning_count": warning,
+                "warning_percent": round(warning / total * 100, 1) if total else None,
+                "critical_count": critical,
+                "critical_percent": round(critical / total * 100, 1) if total else None,
+            }
+        )
+
+    return trend
+
+
+def get_fleet_alerts(limit: int = 20) -> list[dict]:
+    """Cross-fleet alert feed - charger faults, BMS faults, station/HVAC
+    alerts, and swap failures, merged and sorted newest-first. The per-asset
+    equivalent (get_asset_events) only looks at one asset; this looks at
+    everything, for a 'Top Critical Alerts' style panel.
+
+    Each source is trimmed to its own most-recent `limit` rows via
+    nlargest() BEFORE converting to per-row dicts - at fleet scale (multi-
+    station: tens of thousands of fault/alert rows across 91 days) building
+    a Python dict for every matching row across the ENTIRE history, only to
+    keep the newest `limit` after sorting, was most of this function's cost
+    (confirmed by profiling). No single source can contain more than
+    `limit` of the true global top-`limit`, so trimming per-source first
+    doesn't change the result, just what gets thrown away without ever
+    being turned into a dict."""
+    events: list[dict] = []
+
+    charger_data = _safe_load("charger_data")
+    if not charger_data.empty:
+        faults = charger_data[charger_data["fault_code"].notna()]
+        if len(faults) > limit:
+            faults = faults.nlargest(limit, "timestamp")
+        for _, r in faults.iterrows():
+            events.append(
+                {
+                    "timestamp": _sanitize(r["timestamp"]),
+                    "category": "CHARGER_FAULT",
+                    "severity": "HIGH",
+                    "entity_type": "charger",
+                    "entity_id": r["charger_id"],
+                    "station_id": r["station_id"],
+                    "description": f"Fault code {r['fault_code']}",
+                }
+            )
+
+    battery_data = _safe_load("battery_data")
+    if not battery_data.empty:
+        bfaults = battery_data[battery_data["bms_fault_code"].notna()]
+        if len(bfaults) > limit:
+            bfaults = bfaults.nlargest(limit, "timestamp")
+        for _, r in bfaults.iterrows():
+            events.append(
+                {
+                    "timestamp": _sanitize(r["timestamp"]),
+                    "category": "BMS_FAULT",
+                    "severity": "CRITICAL",
+                    "entity_type": "battery",
+                    "entity_id": r["battery_id"],
+                    "station_id": r["station_id"],
+                    "description": f"BMS fault {r['bms_fault_code']}",
+                }
+            )
+
+    peripheral = _safe_load("peripheral_data")
+    if not peripheral.empty:
+        alerts = peripheral[
+            (peripheral["peripheral_type"] == "ALERT") & (peripheral["severity"].isin(["WARNING", "CRITICAL"]))
+        ]
+        if len(alerts) > limit:
+            alerts = alerts.nlargest(limit, "timestamp")
+        for _, r in alerts.iterrows():
+            events.append(
+                {
+                    "timestamp": _sanitize(r["timestamp"]),
+                    "category": "STATION_ALERT",
+                    "severity": r["severity"],
+                    "entity_type": "station",
+                    "entity_id": r.get("peripheral_id"),
+                    "station_id": r["station_id"],
+                    "description": r.get("description") or r.get("event_code"),
+                }
+            )
+
+    swaps = _safe_load("swap_records")
+    if not swaps.empty:
+        failed = swaps[swaps["swap_status"] == "FAILED"]
+        if len(failed) > limit:
+            failed = failed.nlargest(limit, "timestamp_start")
+        for _, r in failed.iterrows():
+            events.append(
+                {
+                    "timestamp": _sanitize(r["timestamp_start"]),
+                    "category": "SWAP_FAILURE",
+                    "severity": "MEDIUM",
+                    "entity_type": "station",
+                    "entity_id": r.get("station_id"),
+                    "station_id": r["station_id"],
+                    "description": r.get("failure_reason") or "Swap failed",
+                }
+            )
+
+    events.sort(key=lambda e: e["timestamp"] or "", reverse=True)
+    return events[:limit]
+
+
+def get_top_failure_reasons(limit: int = 5, scope: str = "battery") -> list[dict]:
+    """% breakdown of detected anomaly signals across the current fleet
+    (battery-level by default; pass scope='asset' for dock-level). Percent is
+    of total signal *occurrences*, not of population, so it reads like the
+    dashboard mockup's "32% / 24% / 18% ..." breakdown of reasons."""
+    table_name = "battery_anomaly_scores" if scope == "battery" else "asset_anomaly_scores"
+    anomaly = _safe_load(table_name)
+    if anomaly.empty:
+        return []
+
+    counter: Counter[str] = Counter()
+    for signals_str in anomaly["detected_signals"]:
+        for label in _split_semicolon(signals_str):
+            if label and label not in ("No anomalies detected",):
+                counter[label] += 1
+
+    total_signals = sum(counter.values())
+    if total_signals == 0:
+        return []
+
+    return [
+        {"reason": label, "count": count, "percent": round(count / total_signals * 100, 1)}
+        for label, count in counter.most_common(limit)
+    ]
+
+
+def get_dock_health_distribution() -> dict:
+    """Dock slice of the 'Asset Health Distribution' donut, from the
+    dock-level engine (ai/engines/health.py).
+
+    This is the logic get_charger_health_distribution() used to run, back when
+    a charger had no engine of its own and borrowed the dock's score. The two
+    are now genuinely separate engines scoring different things (swap slot vs
+    power-electronics unit), so each reports its own numbers - see
+    ai/features/charger_engineering.py's module docstring.
+
+    A dock whose charger cannot currently communicate counts as Offline
+    regardless of its last-known classification - a stale score isn't a
+    current reading."""
+    status = get_charger_status()
+    if status.empty:
+        return {
+            "total": 0,
+            "healthy": _distribution_bucket(0, 0),
+            "warning": _distribution_bucket(0, 0),
+            "critical": _distribution_bucket(0, 0),
+            "offline": _distribution_bucket(0, 0),
+        }
+
+    master = _safe_load("asset_master")
+    health = _safe_load("asset_health_scores")
+
+    # dock_id/charger_id are only unique WITHIN a station - see
+    # _add_asset_id()'s docstring in ai/features/engineering.py - so this
+    # joins on (station_id, charger_id) together, not the bare id.
+    df = (
+        status.merge(master[["asset_id", "station_id", "charger_id"]], on=["station_id", "charger_id"], how="left")
+        if not master.empty
+        else status.assign(asset_id=None)
+    )
+    df = (
+        df.merge(health[["asset_id", "classification"]], on="asset_id", how="left")
+        if not health.empty
+        else df.assign(classification=None)
+    )
+
+    total = len(df)
+    online_bool = df["online"].fillna(False).astype(bool)
+    online_count = int(online_bool.sum())
+    offline = total - online_count
+
+    online_df = df[online_bool]
+    healthy = int((online_df["classification"] == "HEALTHY").sum())
+    critical = int((online_df["classification"] == "CRITICAL").sum())
+    warning = online_count - healthy - critical
+
+    return {
+        "total": total,
+        "healthy": _distribution_bucket(healthy, total),
+        "warning": _distribution_bucket(warning, total),
+        "critical": _distribution_bucket(critical, total),
+        "offline": _distribution_bucket(offline, total),
+    }
+
+
+def _dock_risk_counts() -> dict:
+    """Dock counterpart of _charger_risk_counts(), from the dock engine's own
+    tables."""
+    health = _safe_load("asset_health_scores")
+    risk = _safe_load("asset_predictive_risk")
+    total = len(health)
+
+    risk_counts = risk["risk_category"].value_counts().to_dict() if not risk.empty else {}
+    high_risk = risk_counts.get("HIGH", 0) + risk_counts.get("CRITICAL", 0)
+    predicted_failures = risk_counts.get("CRITICAL", 0)
+    maintenance_due = int((health["classification"] == "WATCH").sum()) if not health.empty else 0
+
+    return {
+        "total": total,
+        "high_risk_assets": _distribution_bucket(high_risk, total),
+        "maintenance_due": _distribution_bucket(maintenance_due, total),
+        "predicted_failures": _distribution_bucket(predicted_failures, total),
+    }
+
+
+def get_charger_health_distribution() -> dict:
+    """Charger slice of the 'Asset Health Distribution' donut, from the
+    charger's OWN engine (ai/engines/charger_health.py).
+
+    This used to reuse the dock-level classification, because chargers had no
+    dedicated engine - which made the charger and dock slices of the dashboard
+    numerically identical. They are now independently scored: the dock engine
+    scores a swap slot (and mixes in battery-side signals), the charger engine
+    scores the power-electronics unit. See ai/features/charger_engineering.py.
+
+    A charger with no current communication (get_charger_status()'s `online`)
+    counts as Offline regardless of its last-known classification - a stale
+    score isn't a current reading. The six chargers that have never reported
+    at all land in the same Offline bucket rather than being dropped."""
+    df = get_charger_scores_overview()
+    if df.empty:
+        return {
+            "total": 0,
+            "healthy": _distribution_bucket(0, 0),
+            "warning": _distribution_bucket(0, 0),
+            "critical": _distribution_bucket(0, 0),
+            "offline": _distribution_bucket(0, 0),
+        }
+    df = df.rename(columns={"health_classification": "classification"})
+
+    total = len(df)
+    # Arithmetic rather than `~online_bool` - see get_stations_overview()'s
+    # identical dtype-pitfall note above.
+    online_bool = df["online"].fillna(False).astype(bool)
+    online_count = int(online_bool.sum())
+    offline = total - online_count
+
+    online_df = df[online_bool]
+    healthy = int((online_df["classification"] == "HEALTHY").sum())
+    critical = int((online_df["classification"] == "CRITICAL").sum())
+    warning = online_count - healthy - critical  # WATCH, AT_RISK, or unscored-but-online
+
+    return {
+        "total": total,
+        "healthy": _distribution_bucket(healthy, total),
+        "warning": _distribution_bucket(warning, total),
+        "critical": _distribution_bucket(critical, total),
+        "offline": _distribution_bucket(offline, total),
+    }
+
+
+def _charger_risk_counts() -> dict:
+    """Charger counterpart of _battery_risk_counts(), from the charger's own
+    engine - see get_charger_health_distribution() above for why this no
+    longer borrows the dock-level tables.
+
+    `total` is the scored population (chargers with telemetry), matching the
+    other asset types' risk summaries, which are likewise denominated over
+    what the engine could actually score."""
+    health = _safe_load("charger_health_scores")
+    risk = _safe_load("charger_predictive_risk")
+    total = len(health)
+
+    risk_counts = risk["risk_category"].value_counts().to_dict() if not risk.empty else {}
+    high_risk = risk_counts.get("HIGH", 0) + risk_counts.get("CRITICAL", 0)
+    predicted_failures = risk_counts.get("CRITICAL", 0)
+    maintenance_due = int((health["classification"] == "WATCH").sum()) if not health.empty else 0
+
+    return {
+        "total": total,
+        "high_risk_assets": _distribution_bucket(high_risk, total),
+        "maintenance_due": _distribution_bucket(maintenance_due, total),
+        "predicted_failures": _distribution_bucket(predicted_failures, total),
+    }
+
+
+def get_station_health_distribution() -> dict:
+    """Station-granularity slice of the 'Asset Health Distribution' donut,
+    backed by the real per-station scoring engine (ai/engines/station_health.py)
+    - not a rollup of its docks. A station with no chargers currently
+    communicating counts as Offline regardless of its last-known
+    classification, same convention as get_charger_health_distribution()."""
+    stations = get_stations_overview()
+    total = len(stations)
+    health = _safe_load("station_health_scores")
+    classification_by_station = (
+        health.set_index("station_id")["classification"].to_dict() if not health.empty else {}
+    )
+
+    counts = {"healthy": 0, "warning": 0, "critical": 0, "offline": 0}
+    for s in stations:
+        if not s["online"]:
+            counts["offline"] += 1
+        else:
+            counts[_health_bucket(classification_by_station.get(s["station_id"]))] += 1
+
+    return {
+        "total": total,
+        "healthy": _distribution_bucket(counts["healthy"], total),
+        "warning": _distribution_bucket(counts["warning"], total),
+        "critical": _distribution_bucket(counts["critical"], total),
+        "offline": _distribution_bucket(counts["offline"], total),
+    }
+
+
+def _station_risk_counts() -> dict:
+    """Station-granularity counterpart of _battery_risk_counts() /
+    _charger_risk_counts(), backed by the real per-station predictive-risk
+    engine (ai/engines/station_risk.py) - see
+    get_station_health_distribution() above. maintenance_due is the same
+    WATCH-classification proxy used everywhere else - see
+    MAINTENANCE_DUE_NOTE."""
+    health = _safe_load("station_health_scores")
+    risk = _safe_load("station_predictive_risk")
+    total = len(health)
+
+    risk_counts = risk["risk_category"].value_counts().to_dict() if not risk.empty else {}
+    high_risk = risk_counts.get("HIGH", 0) + risk_counts.get("CRITICAL", 0)
+    predicted_failures = risk_counts.get("CRITICAL", 0)
+    maintenance_due = int((health["classification"] == "WATCH").sum()) if not health.empty else 0
+
+    return {
+        "total": total,
+        "high_risk_assets": _distribution_bucket(high_risk, total),
+        "maintenance_due": _distribution_bucket(maintenance_due, total),
+        "predicted_failures": _distribution_bucket(predicted_failures, total),
+    }
+
+
+def get_fleet_health_distribution() -> dict:
+    """Dashboard 'Asset Health Distribution' donut, pooled across every
+    asset class in the sample data - Station, Dock, Charger, and Battery -
+    not batteries alone. Each class keeps its own classification logic (a
+    battery's health isn't measured the same way as a station's - see the
+    get_*_health_distribution() functions above); this only sums the
+    resulting bucket counts across classes. `by_asset_type` carries the
+    per-class breakdown behind the total, so a consumer can still render
+    "1 station / 15 docks / 15 chargers / 60 batteries" tiles alongside the
+    pooled donut.
+
+    Dock and Charger are now scored by two SEPARATE engines - the dock
+    engine scores the swap slot (mixing in battery-side signals), the charger
+    engine scores the power-electronics unit (see
+    ai/features/charger_engineering.py) - so `by_asset_type` reports each
+    one's own numbers rather than one aliasing the other.
+
+    They remain the same physical bay, though, so only the charger is added
+    into `total`/the pooled buckets: counting both would report the same 15
+    physical units as 30. "dock" is therefore present in the breakdown for
+    querying, but deliberately not pooled."""
+    pooled_by_type = {
+        "battery": get_battery_health_distribution(),
+        "charger": get_charger_health_distribution(),
+        "station": get_station_health_distribution(),
+    }
+
+    total = sum(v["total"] for v in pooled_by_type.values())
+    counts = {
+        bucket: sum(v[bucket]["count"] for v in pooled_by_type.values())
+        for bucket in ("healthy", "warning", "critical", "offline")
+    }
+
+    by_type = {**pooled_by_type, "dock": get_dock_health_distribution()}
+
+    return {
+        "total": total,
+        "as_of": _current_scored_at(),
+        **{bucket: _distribution_bucket(count, total) for bucket, count in counts.items()},
+        "by_asset_type": by_type,
+    }
+
+
+def get_fleet_risk_summary() -> dict:
+    """Dashboard 'AI Risk Summary (Next 24 Hrs)' tile, pooled across every
+    asset class in the sample data - Station, Dock, Charger, and Battery -
+    not batteries alone. `by_asset_type` carries the per-class breakdown
+    behind the total. maintenance_due is an approximation everywhere it
+    appears - see MAINTENANCE_DUE_NOTE.
+
+    Dock and Charger are independently scored here too (same reasoning as
+    get_fleet_health_distribution()) - each reports its own engine's numbers,
+    but only the charger is pooled into `total`, since dock and charger are
+    the same physical bay and counting both would double it."""
+    pooled_by_type = {
+        "battery": _battery_risk_counts(),
+        "charger": _charger_risk_counts(),
+        "station": _station_risk_counts(),
+    }
+
+    total = sum(v["total"] for v in pooled_by_type.values())
+    counts = {
+        metric: sum(v[metric]["count"] for v in pooled_by_type.values())
+        for metric in ("high_risk_assets", "maintenance_due", "predicted_failures")
+    }
+
+    by_type = {**pooled_by_type, "dock": _dock_risk_counts()}
+
+    return {
+        "total": total,
+        "window": "next_24h",
+        "as_of": _current_scored_at(),
+        "high_risk_assets": {**_distribution_bucket(counts["high_risk_assets"], total), "note": None},
+        "maintenance_due": {
+            **_distribution_bucket(counts["maintenance_due"], total),
+            "note": MAINTENANCE_DUE_NOTE,
+        },
+        "predicted_failures": {**_distribution_bucket(counts["predicted_failures"], total), "note": None},
+        "by_asset_type": by_type,
+    }
+
+
+RISK_CATEGORY_ORDER = {"LOW": 0, "MODERATE": 1, "HIGH": 2, "CRITICAL": 3}
+
+
+def get_predictive_warnings(asset_type: str | None = None, min_category: str | None = None) -> list[dict]:
+    """Predictive Warnings feed spanning every asset type in the sample data
+    - Station, Dock, Charger, and Battery - not just batteries/chargers.
+    Sourced from the same three predictive-risk tables everything else in
+    this module reads (asset_predictive_risk, battery_predictive_risk,
+    station_predictive_risk) - this doesn't compute anything new, it just
+    unions and relabels them into one feed.
+
+    Dock and Charger share one row of asset_predictive_risk (see
+    get_fleet_health_distribution()'s docstring for why) - each row is
+    still emitted twice, once per label, so filtering by either name works;
+    it is not a case of one asset type "missing" from the union.
+
+    `min_category` filters to risk_category at or above the given severity
+    (LOW < MODERATE < HIGH < CRITICAL) - e.g. "HIGH" for only the warnings
+    worth surfacing on a dashboard rather than every scored asset."""
+    dock_risk = _safe_load("asset_predictive_risk")
+    dock_master = _safe_load("asset_master")
+    battery_risk = _safe_load("battery_predictive_risk")
+    station_risk = _safe_load("station_predictive_risk")
+
+    warnings: list[dict] = []
+
+    if not dock_risk.empty:
+        location_by_asset = (
+            dock_master.set_index("asset_id")["location"].to_dict() if not dock_master.empty else {}
+        )
+        for _, row in dock_risk.iterrows():
+            base = {
+                "asset_id": row["asset_id"],
+                "location": location_by_asset.get(row["asset_id"]),
+                "risk_score": _sanitize(row["risk_score"]),
+                "risk_category": row["risk_category"],
+                "priority": row["priority"],
+                "likely_issue": row.get("likely_issue"),
+                "prediction_window": row.get("prediction_window"),
+                "scored_at": _sanitize(row.get("scored_at")),
+            }
+            warnings.append({"asset_type": "DOCK", **base})
+            warnings.append({"asset_type": "CHARGER", **base})
+
+    if not battery_risk.empty:
+        for _, row in battery_risk.iterrows():
+            warnings.append(
+                {
+                    "asset_type": "BATTERY",
+                    "asset_id": row["battery_id"],
+                    "location": None,
+                    "risk_score": _sanitize(row["risk_score"]),
+                    "risk_category": row["risk_category"],
+                    "priority": row["priority"],
+                    "likely_issue": row.get("likely_issue"),
+                    "prediction_window": row.get("prediction_window"),
+                    "scored_at": _sanitize(row.get("scored_at")),
+                }
+            )
+
+    if not station_risk.empty:
+        for _, row in station_risk.iterrows():
+            warnings.append(
+                {
+                    "asset_type": "STATION",
+                    "asset_id": row["station_id"],
+                    "location": location_for_station(row["station_id"]),
+                    "risk_score": _sanitize(row["risk_score"]),
+                    "risk_category": row["risk_category"],
+                    "priority": row["priority"],
+                    "likely_issue": row.get("likely_issue"),
+                    "prediction_window": row.get("prediction_window"),
+                    "scored_at": _sanitize(row.get("scored_at")),
+                }
+            )
+
+    if asset_type:
+        asset_type = asset_type.upper()
+        if asset_type not in ("STATION", "DOCK", "CHARGER", "BATTERY"):
+            raise ValueError(f"Invalid asset_type: {asset_type}")
+        warnings = [w for w in warnings if w["asset_type"] == asset_type]
+
+    if min_category:
+        min_category = min_category.upper()
+        if min_category not in RISK_CATEGORY_ORDER:
+            raise ValueError(f"Invalid min_category: {min_category}")
+        threshold = RISK_CATEGORY_ORDER[min_category]
+        warnings = [w for w in warnings if RISK_CATEGORY_ORDER.get(w["risk_category"], -1) >= threshold]
+
+    warnings.sort(key=lambda w: w["risk_score"], reverse=True)
+    return warnings
+
+
+def get_dashboard_command_center() -> dict:
+    """Everything Screen 1 needs in one call - a thin aggregator over the
+    functions above, not a new computation. Individual endpoints remain the
+    source of truth for their own dedicated screens (Stations, Chargers,
+    Batteries, Alerts); this exists purely to avoid the dashboard's first
+    paint firing 7 separate requests."""
+    return {
+        "stations": get_stations_summary(),
+        "chargers": get_chargers_summary(),
+        "batteries": get_battery_fleet_summary(),
+        "asset_health_distribution": get_fleet_health_distribution(),
+        "ai_risk_summary": get_fleet_risk_summary(),
+        "battery_health_trend": get_battery_health_trend(),
+        "top_critical_alerts": get_fleet_alerts(limit=5),
+        "top_at_risk_batteries": get_battery_risk_list(sort_by="risk", order="desc")[:5],
+        "top_failure_reasons": get_top_failure_reasons(limit=5),
+    }
+
+
+# ===========================================================================
+# Charger scoring (POC-03..06 at charger granularity)
+#
+# Registry-driven, not score-driven: every function below starts from
+# station_dock_master (all 390 registered chargers) and LEFT-joins the score
+# tables, rather than starting from charger_health_scores. Six chargers in this
+# dataset have never produced a single telemetry row, so they legitimately have
+# no baseline and cannot be scored - but "never reported" means OFFLINE, not
+# absent, and dropping them would quietly shrink the denominator of every
+# charger KPI. Same principle get_charger_status() already documents.
+# ===========================================================================
+
+CHARGER_SCORE_COLUMNS = [
+    "charger_uid",
+    "charger_id",
+    "station_id",
+    "dock_id",
+    "location",
+    "online",
+    "faulty",
+    "health_score",
+    "health_classification",
+    "anomaly_score",
+    "anomaly_severity",
+    "risk_score",
+    "risk_category",
+    "priority",
+    "likely_issue",
+    "prediction_window",
+    "scored_at",
+]
+
+
+def _charger_registry() -> pd.DataFrame:
+    """All registered chargers with their composite uid + station/dock context.
+    `charger_uid` matches the key the charger engines score on (see
+    ai/features/charger_engineering.py's build_charger_asset_id())."""
+    sdm = _safe_load("station_dock_master")
+    if sdm.empty:
+        return pd.DataFrame(columns=["charger_uid", "charger_id", "station_id", "dock_id"])
+    df = sdm[["station_id", "dock_id", "charger_id"]].drop_duplicates().copy()
+    df["charger_uid"] = df["station_id"].astype(str) + "-" + df["charger_id"].astype(str)
+    return df
+
+
+def get_charger_scores_overview() -> pd.DataFrame:
+    df = _charger_registry()
+    if df.empty:
+        return pd.DataFrame(columns=CHARGER_SCORE_COLUMNS)
+    df["location"] = df["station_id"].map(location_for_station)
+
+    status = get_charger_status()
+    if not status.empty:
+        df = df.merge(
+            status[["station_id", "charger_id", "online", "faulty"]],
+            on=["station_id", "charger_id"],
+            how="left",
+        )
+    df["online"] = df.get("online", pd.Series(False, index=df.index)).fillna(False).astype(bool)
+    df["faulty"] = df.get("faulty", pd.Series(False, index=df.index)).fillna(False).astype(bool)
+
+    health = _safe_load("charger_health_scores")
+    if not health.empty:
+        df = df.merge(
+            health[["charger_uid", "health_score", "classification"]].rename(
+                columns={"classification": "health_classification"}
+            ),
+            on="charger_uid",
+            how="left",
+        )
+
+    anomaly = _safe_load("charger_anomaly_scores")
+    if not anomaly.empty:
+        df = df.merge(
+            anomaly[["charger_uid", "anomaly_score", "severity"]].rename(
+                columns={"severity": "anomaly_severity"}
+            ),
+            on="charger_uid",
+            how="left",
+        )
+
+    risk = _safe_load("charger_predictive_risk")
+    if not risk.empty:
+        df = df.merge(
+            risk[
+                [
+                    "charger_uid",
+                    "risk_score",
+                    "risk_category",
+                    "priority",
+                    "likely_issue",
+                    "prediction_window",
+                    "scored_at",
+                ]
+            ],
+            on="charger_uid",
+            how="left",
+        )
+
+    return df
+
+
+def list_charger_scores() -> list[dict]:
+    df = get_charger_scores_overview()
+    if df.empty:
+        return []
+    cols = [c for c in CHARGER_SCORE_COLUMNS if c in df.columns]
+    df = df.sort_values("risk_score", ascending=False, na_position="last")
+    return _records(df[cols])
+
+
+def get_charger_detail(charger_uid: str) -> dict | None:
+    """Charger 360 - the charger-unit equivalent of get_station_detail()/
+    get_battery_detail(), plus the battery currently docked on it."""
+    overview = get_charger_scores_overview()
+    row = overview[overview["charger_uid"] == charger_uid]
+    if row.empty:
+        return None
+
+    cols = [c for c in CHARGER_SCORE_COLUMNS if c in overview.columns]
+    detail = _records(row[cols])[0]
+
+    health = _safe_load("charger_health_scores")
+    h = health[health["charger_uid"] == charger_uid] if not health.empty else health
+    if not h.empty:
+        hrow = h.iloc[0]
+        detail["dimension_scores"] = {
+            "thermal": _sanitize(hrow.get("thermal_score")),
+            "power_delivery": _sanitize(hrow.get("power_delivery_score")),
+            "efficiency": _sanitize(hrow.get("efficiency_score")),
+            "supply": _sanitize(hrow.get("supply_score")),
+            "reliability": _sanitize(hrow.get("reliability_score")),
+        }
+    else:
+        detail["dimension_scores"] = None
+
+    anomaly = _safe_load("charger_anomaly_scores")
+    a = anomaly[anomaly["charger_uid"] == charger_uid] if not anomaly.empty else anomaly
+    detail["detected_signals"] = _split_semicolon(a.iloc[0]["detected_signals"]) if not a.empty else []
+
+    risk = _safe_load("charger_predictive_risk")
+    r = risk[risk["charger_uid"] == charger_uid] if not risk.empty else risk
+    detail["risk_note"] = _sanitize(r.iloc[0]["risk_note"]) if not r.empty else None
+
+    recs = _safe_load("charger_recommendations")
+    rec = recs[recs["charger_uid"] == charger_uid] if not recs.empty else recs
+    if not rec.empty:
+        rrow = rec.iloc[0]
+        detail["sla"] = rrow.get("sla")
+        detail["business_impact"] = rrow.get("business_impact")
+        detail["suggested_checks"] = _split_semicolon(rrow.get("suggested_checks"))
+    else:
+        detail["sla"] = None
+        detail["business_impact"] = None
+        detail["suggested_checks"] = []
+
+    # Unscored chargers are the never-reported six - say so explicitly rather
+    # than returning a row of nulls the caller has to interpret.
+    detail["scored"] = bool(not h.empty)
+    detail["current_battery"] = get_charger_current_battery(charger_uid)
+    return detail
+
+
+def get_charger_risk_list(limit: int = 10) -> list[dict]:
+    rows = [r for r in list_charger_scores() if r.get("risk_score") is not None]
+    return rows[:limit]
+
+
+# ===========================================================================
+# Battery <-> station / dock / charger linkage
+#
+# Three sources, and they answer different questions - mixing them up gives
+# subtly wrong answers, so each is used only for what it actually knows:
+#
+#   battery_data.(station_id, dock_id)  -> where the battery IS (its own BMS
+#                                          reporting its location)
+#   charger_data.battery_id             -> what a CHARGER currently holds
+#                                          (the charger's view of the same fact)
+#   swap_records                        -> how it MOVED (history: which battery
+#                                          was accepted into / released from
+#                                          which dock+charger, and when)
+#
+# dock_id/charger_id are only unique WITHIN a station (see _add_asset_id()'s
+# docstring in ai/features/engineering.py), so every join below keys on the
+# (station_id, dock_id) / (station_id, charger_id) pair, never the bare id.
+# ===========================================================================
+
+
+def _latest_battery_placement() -> pd.DataFrame:
+    """One row per battery: its most recent reported station/dock, joined to
+    that dock's charger from the registry."""
+    battery_data = _safe_load("battery_data")
+    if battery_data.empty:
+        return pd.DataFrame(columns=["battery_id", "station_id", "dock_id", "charger_id", "charger_uid"])
+
+    idx = battery_data.groupby("battery_id")["timestamp"].idxmax()
+    latest = battery_data.loc[
+        idx, ["battery_id", "station_id", "dock_id", "battery_status", "soc_percent", "soh_percent", "timestamp"]
+    ].copy()
+
+    sdm = _safe_load("station_dock_master")
+    if not sdm.empty:
+        latest = latest.merge(
+            sdm[["station_id", "dock_id", "charger_id"]].drop_duplicates(),
+            on=["station_id", "dock_id"],
+            how="left",
+        )
+    else:
+        latest["charger_id"] = None
+
+    latest["charger_uid"] = latest["station_id"].astype(str) + "-" + latest["charger_id"].astype(str)
+    latest.loc[latest["charger_id"].isna(), "charger_uid"] = None
+    return latest
+
+
+def _battery_swap_history(battery_id: str, limit: int = 10) -> list[dict]:
+    """This battery's recent swap events, whichever side of the swap it was
+    on. `role` distinguishes them: ACCEPTED = the depleted pack coming in and
+    going onto a charger, RELEASED = the charged pack handed to the rider."""
+    swaps = _safe_load("swap_records")
+    if swaps.empty:
+        return []
+
+    accepted = swaps[swaps["incoming_battery_id"] == battery_id].copy()
+    accepted["role"] = "ACCEPTED"
+    accepted = accepted.rename(columns={"accepted_dock_id": "dock_id", "accepted_charger_id": "charger_id"})
+
+    released = swaps[swaps["released_battery_id"] == battery_id].copy()
+    released["role"] = "RELEASED"
+    released = released.rename(columns={"released_dock_id": "dock_id", "released_charger_id": "charger_id"})
+
+    cols = ["swap_id", "timestamp_start", "station_id", "dock_id", "charger_id", "swap_status", "failure_reason", "role"]
+    combined = pd.concat(
+        [accepted[[c for c in cols if c in accepted.columns]], released[[c for c in cols if c in released.columns]]],
+        ignore_index=True,
+    )
+    if combined.empty:
+        return []
+
+    combined = combined.sort_values("timestamp_start", ascending=False).head(limit)
+    combined["charger_uid"] = combined["station_id"].astype(str) + "-" + combined["charger_id"].astype(str)
+    combined.loc[combined["charger_id"].isna(), "charger_uid"] = None
+    combined["location"] = combined["station_id"].map(location_for_station)
+    return _records(combined.rename(columns={"timestamp_start": "timestamp"}))
+
+
+def get_battery_linkage(battery_id: str, history_limit: int = 10) -> dict | None:
+    """Where a battery currently sits (station/dock/charger), the health of the
+    charger it is on, and how it got there."""
+    placement = _latest_battery_placement()
+    row = placement[placement["battery_id"] == battery_id]
+    if row.empty:
+        return None
+    r = row.iloc[0]
+
+    station_id = r.get("station_id")
+    charger_uid = r.get("charger_uid")
+
+    current = {
+        "station_id": station_id,
+        "location": location_for_station(station_id) if pd.notna(station_id) else None,
+        "dock_id": _sanitize(r.get("dock_id")),
+        "charger_id": _sanitize(r.get("charger_id")),
+        "charger_uid": _sanitize(charger_uid),
+        "battery_status": _sanitize(r.get("battery_status")),
+        "soc_percent": _sanitize(r.get("soc_percent")),
+        "soh_percent": _sanitize(r.get("soh_percent")),
+        "last_seen": _sanitize(r.get("timestamp")),
+    }
+
+    # The charger's own score, so "this battery is degrading" can be read
+    # against "...and it has been sitting on a charger that is also degrading".
+    charger_health = None
+    if charger_uid and pd.notna(charger_uid):
+        overview = get_charger_scores_overview()
+        crow = overview[overview["charger_uid"] == charger_uid]
+        if not crow.empty:
+            c = crow.iloc[0]
+            charger_health = {
+                "charger_uid": charger_uid,
+                "health_score": _sanitize(c.get("health_score")),
+                "health_classification": _sanitize(c.get("health_classification")),
+                "risk_score": _sanitize(c.get("risk_score")),
+                "risk_category": _sanitize(c.get("risk_category")),
+                "online": bool(c.get("online")),
+                "faulty": bool(c.get("faulty")),
+            }
+
+    battery_health = None
+    bh = _safe_load("battery_health_scores")
+    b = bh[bh["battery_id"] == battery_id] if not bh.empty else bh
+    if not b.empty:
+        brow = b.iloc[0]
+        battery_health = {
+            "health_score": _sanitize(brow.get("health_score")),
+            "health_classification": _sanitize(brow.get("classification")),
+        }
+
+    return {
+        "battery_id": battery_id,
+        "battery_health": battery_health,
+        "current_placement": current,
+        "current_charger_health": charger_health,
+        "recent_swaps": _battery_swap_history(battery_id, limit=history_limit),
+    }
+
+
+def get_charger_current_battery(charger_uid: str) -> dict | None:
+    """Which battery the charger most recently reported holding. Uses
+    charger_data (the charger's own view) rather than battery_data, so a
+    charger that has stopped hearing from its battery still reports what it
+    last had rather than silently showing nothing."""
+    charger_data = _safe_load("charger_data")
+    if charger_data.empty or "battery_id" not in charger_data.columns:
+        return None
+
+    uid = charger_data["station_id"].astype(str) + "-" + charger_data["charger_id"].astype(str)
+    subset = charger_data[(uid == charger_uid) & charger_data["battery_id"].notna()]
+    if subset.empty:
+        return None
+
+    r = subset.loc[subset["timestamp"].idxmax()]
+    battery_id = r["battery_id"]
+
+    bh = _safe_load("battery_health_scores")
+    b = bh[bh["battery_id"] == battery_id] if not bh.empty else bh
+    return {
+        "battery_id": battery_id,
+        "charger_status": _sanitize(r.get("charger_status")),
+        "charging_soc_percent": _sanitize(r.get("charging_soc_percent")),
+        "last_seen": _sanitize(r.get("timestamp")),
+        "health_score": _sanitize(b.iloc[0].get("health_score")) if not b.empty else None,
+        "health_classification": _sanitize(b.iloc[0].get("classification")) if not b.empty else None,
+    }
+
+
+def get_charger_battery_history(charger_uid: str, limit: int = 10) -> list[dict]:
+    """Distinct batteries this charger has held recently, newest first."""
+    charger_data = _safe_load("charger_data")
+    if charger_data.empty or "battery_id" not in charger_data.columns:
+        return []
+
+    uid = charger_data["station_id"].astype(str) + "-" + charger_data["charger_id"].astype(str)
+    subset = charger_data[(uid == charger_uid) & charger_data["battery_id"].notna()]
+    if subset.empty:
+        return []
+
+    latest_per_battery = subset.loc[subset.groupby("battery_id")["timestamp"].idxmax()]
+    latest_per_battery = latest_per_battery.sort_values("timestamp", ascending=False).head(limit)
+    out = latest_per_battery[["battery_id", "charger_status", "charging_soc_percent", "timestamp"]].rename(
+        columns={"timestamp": "last_seen"}
+    )
+    return _records(out)
+
+
+def get_station_batteries(station_id: str) -> list[dict]:
+    """Every battery currently reporting itself at this station, with the dock
+    and charger it occupies and its own health."""
+    placement = _latest_battery_placement()
+    if placement.empty:
+        return []
+    subset = placement[placement["station_id"] == station_id].copy()
+    if subset.empty:
+        return []
+
+    bh = _safe_load("battery_health_scores")
+    if not bh.empty:
+        subset = subset.merge(
+            bh[["battery_id", "health_score", "classification"]].rename(
+                columns={"classification": "health_classification"}
+            ),
+            on="battery_id",
+            how="left",
+        )
+
+    br = _safe_load("battery_predictive_risk")
+    if not br.empty:
+        subset = subset.merge(
+            br[["battery_id", "risk_score", "risk_category", "priority"]], on="battery_id", how="left"
+        )
+
+    subset = subset.sort_values("risk_score", ascending=False, na_position="last")
+    cols = [
+        "battery_id", "dock_id", "charger_id", "charger_uid", "battery_status",
+        "soc_percent", "soh_percent", "health_score", "health_classification",
+        "risk_score", "risk_category", "priority", "timestamp",
+    ]
+    cols = [c for c in cols if c in subset.columns]
+    return _records(subset[cols].rename(columns={"timestamp": "last_seen"}))

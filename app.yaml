@@ -1,0 +1,29 @@
+# Databricks Apps config. `command` must be an array (no shell syntax at the
+# top level) - the "sh -c '...'" pattern below is how to chain two commands
+# within that constraint. $DATABRICKS_APP_PORT is injected automatically at
+# runtime; the app must bind 0.0.0.0, not 127.0.0.1.
+command:
+  - sh
+  - -c
+  - "python scripts/bootstrap.py && uvicorn backend.main:app --host 0.0.0.0 --port $DATABRICKS_APP_PORT"
+
+env:
+  # Attach an "Secret" resource to the app in the workspace UI first
+  # (Compute > Apps > this app > Resources) - its default resource key is
+  # "secret", which valueFrom references here. Skipping this just means the
+  # Copilot degrades to structured-data-only responses (see ai/copilot/llm.py)
+  # rather than the app failing to start.
+  - name: ANTHROPIC_API_KEY
+    valueFrom: secret
+  - name: ANTHROPIC_MODEL
+    value: "claude-opus-5"
+
+  # Once the ingestion/scoring pipeline lands data into a Unity Catalog
+  # Volume on a schedule (e.g. via the databricks/*.py notebooks as a Job)
+  # instead of being rebuilt at every app start by bootstrap.py above,
+  # uncomment these to point at it - no code change needed, backend/config.py
+  # already reads raw_data_dir/processed_data_dir from the environment.
+  # - name: RAW_DATA_DIR
+  #   value: "/Volumes/asset_intelligence/poc/raw"
+  # - name: PROCESSED_DATA_DIR
+  #   value: "/Volumes/asset_intelligence/poc/processed"

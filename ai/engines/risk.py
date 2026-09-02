@@ -1,0 +1,188 @@
+"""
+POC-05 — Predictive Risk Engine.
+
+Turns the health score (POC-03) and anomaly score (POC-04) into a forward-
+looking risk %, a prediction window, a likely-issue category, and a field
+priority. Deliberately rule-based, not a black-box model: every output here
+must be traceable back to the health/anomaly engines that fed it, because the
+Copilot (POC-08) is only allowed to *explain* this result, never compute its
+own version of it.
+
+POC constraint (§9.3): this is an early-warning risk estimate, not a
+confirmed-failure prediction. `risk_note` on every row exists so that
+wording carries through to the API and the Copilot verbatim instead of being
+softened/forgotten downstream.
+"""
+
+from __future__ import annotations
+
+import pandas as pd
+
+from ai.engines.scoring_utils import clamp, classify_risk
+
+# risk_score = RISK_WEIGHTS.anomaly * anomaly_score + RISK_WEIGHTS.health_deficit * (100 - health_score)
+# anomaly_score already folds in both current-state deviation AND recent
+# trend/velocity (see ai/engines/anomaly.py), so it gets the larger weight;
+# health_score anchors the estimate to the asset's overall condition so a
+# single-day spike on an otherwise healthy asset doesn't spike risk alone.
+RISK_WEIGHTS = {
+    "anomaly": 0.6,
+    "health_deficit": 0.4,
+}
+
+PRIORITY_MAP = {
+    "CRITICAL": "P1",
+    "HIGH": "P2",
+    "MODERATE": "P3",
+    "LOW": "P4",
+}
+
+# Static per-band window for POC scope. See module docstring/README for the
+# option to refine this using per-category trend velocity later.
+PREDICTION_WINDOW_MAP = {
+    "CRITICAL": "48 hours",
+    "HIGH": "72 hours",
+    "MODERATE": "7 days",
+    "LOW": "No immediate risk - continue monitoring",
+}
+
+RISK_NOTE = (
+    "Predictive risk / early warning estimate based on current health and anomaly "
+    "signals. This is not a confirmed failure prediction."
+)
+
+# Maps POC-02's four failure scenarios to the health-engine dimensions that
+# best evidence them. Electrical (current fluctuation) is a shared signal
+# between cooling and charging per §6.1/§6.2, so it contributes to both at
+# a lower weight rather than owning a category of its own.
+CATEGORY_DIMENSION_WEIGHTS: dict[str, dict[str, float]] = {
+    "cooling": {"temperature": 0.7, "electrical": 0.3},
+    "charging": {"charging": 0.7, "electrical": 0.3},
+    "connectivity": {"connectivity": 1.0},
+    "station_performance": {"operational": 1.0},
+}
+
+CATEGORY_LABELS = {
+    "cooling": "Cooling subsystem degradation",
+    "charging": "Charging subsystem degradation",
+    "connectivity": "Connectivity degradation",
+    "station_performance": "Station performance degradation",
+}
+
+# Below this combined deficit, no single subsystem stands out enough to name.
+MIN_CATEGORY_DEFICIT = 5.0
+
+# Anomaly-engine signal labels (ai/engines/anomaly.py ANOMALY_CHECKS) that are
+# unambiguous evidence for exactly one POC-02 category. Several signals (e.g.
+# "Charging duration increasing") are genuine shared symptoms across multiple
+# scenarios per requirements §6.1/§6.2 and are deliberately left out here —
+# dimension-deficit weighting handles those. This boost exists because the
+# *dimension* score can be diluted by an unrelated metric in the same
+# dimension (e.g. temperature dimension = charger + battery temperature; a
+# charger-only spike is diluted by an untouched battery reading), while the
+# per-metric anomaly signal is not.
+UNAMBIGUOUS_SIGNAL_CATEGORY = {
+    "Temperature increasing": "cooling",
+    "Charging efficiency decreasing": "charging",
+    "Connectivity degradation": "connectivity",
+    "Swap success declining": "station_performance",
+}
+UNAMBIGUOUS_SIGNAL_BOOST = 25.0
+
+
+def compute_likely_issue(health_row: pd.Series, detected_signals: str = "") -> dict:
+    """
+    Pick the most-implicated POC-02 failure category from a health_scores
+    row's per-dimension scores (plus a boost from any unambiguous anomaly
+    signal). Returns the category key/label plus `likely_issue_signal_share`
+    — the fraction of total cross-dimension deficit attributable to that
+    category. This is a proportion of *rule inputs*, not a statistical
+    confidence interval; keep it labeled as such so nothing downstream
+    (API/Copilot) overstates certainty.
+    """
+    deficits = {
+        "temperature": max(0.0, 100.0 - health_row.get("temperature_score", 100.0)),
+        "charging": max(0.0, 100.0 - health_row.get("charging_score", 100.0)),
+        "electrical": max(0.0, 100.0 - health_row.get("electrical_score", 100.0)),
+        "connectivity": max(0.0, 100.0 - health_row.get("connectivity_score", 100.0)),
+        "operational": max(0.0, 100.0 - health_row.get("operational_score", 100.0)),
+    }
+
+    category_scores = {
+        category: sum(deficits[dim] * weight for dim, weight in weights.items())
+        for category, weights in CATEGORY_DIMENSION_WEIGHTS.items()
+    }
+
+    signals = {s.strip() for s in (detected_signals or "").split(";")}
+    for label, category in UNAMBIGUOUS_SIGNAL_CATEGORY.items():
+        if label in signals:
+            category_scores[category] += UNAMBIGUOUS_SIGNAL_BOOST
+
+    total = sum(category_scores.values())
+    best_category = max(category_scores, key=category_scores.get)
+    best_score = category_scores[best_category]
+
+    if best_score < MIN_CATEGORY_DEFICIT:
+        return {
+            "likely_issue_code": None,
+            "likely_issue": "No dominant issue identified - asset within normal operating envelope",
+            "likely_issue_signal_share": 0.0,
+        }
+
+    return {
+        "likely_issue_code": best_category,
+        "likely_issue": CATEGORY_LABELS[best_category],
+        "likely_issue_signal_share": round(best_score / total, 2) if total > 0 else 0.0,
+    }
+
+
+def compute_predictive_risk(
+    health_scores: pd.DataFrame,
+    anomaly_scores: pd.DataFrame,
+    weights: dict[str, float] = RISK_WEIGHTS,
+) -> pd.DataFrame:
+    merged = health_scores.merge(
+        anomaly_scores[["asset_id", "anomaly_score", "severity", "detected_signals"]],
+        on="asset_id",
+        how="inner",
+        suffixes=("", "_anomaly"),
+    )
+
+    records: list[dict] = []
+    for _, row in merged.iterrows():
+        health_deficit = 100.0 - row["health_score"]
+        risk_score = clamp(
+            weights["anomaly"] * row["anomaly_score"] + weights["health_deficit"] * health_deficit
+        )
+        risk_category = classify_risk(risk_score)
+        if risk_category == "LOW":
+            # Don't name a specific subsystem off noise-level deviations —
+            # naming one here would be false precision on an asset that
+            # isn't actually at risk.
+            issue = {
+                "likely_issue_code": None,
+                "likely_issue": "No significant risk identified",
+                "likely_issue_signal_share": 0.0,
+            }
+        else:
+            issue = compute_likely_issue(row, row["detected_signals"])
+
+        records.append(
+            {
+                "asset_id": row["asset_id"],
+                "risk_score": round(risk_score, 1),
+                "risk_category": risk_category,
+                "priority": PRIORITY_MAP[risk_category],
+                "prediction_window": PREDICTION_WINDOW_MAP[risk_category],
+                **issue,
+                "contributing_health_score": row["health_score"],
+                "contributing_health_classification": row["classification"],
+                "contributing_anomaly_score": row["anomaly_score"],
+                "contributing_anomaly_severity": row["severity"],
+                "detected_signals": row["detected_signals"],
+                "risk_note": RISK_NOTE,
+                "scored_at": row.get("scored_at"),
+            }
+        )
+
+    return pd.DataFrame(records).sort_values("risk_score", ascending=False).reset_index(drop=True)

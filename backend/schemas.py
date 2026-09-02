@@ -1,0 +1,686 @@
+"""Pydantic response/request models for the API (POC-07/08 screens)."""
+
+from __future__ import annotations
+
+from typing import Any
+
+from pydantic import BaseModel
+
+
+class AssetSummary(BaseModel):
+    """One row of the Command Center risk list / Network view / asset list."""
+
+    asset_id: str
+    station_id: str | None = None
+    location: str | None = None
+    asset_type: str | None = None
+    operational_status: str | None = None
+    health_score: float | None = None
+    health_classification: str | None = None
+    anomaly_score: float | None = None
+    anomaly_severity: str | None = None
+    risk_score: float | None = None
+    risk_category: str | None = None
+    priority: str | None = None
+    likely_issue: str | None = None
+    prediction_window: str | None = None
+    scored_at: str | None = None  # when this row's score was last computed
+
+
+class DimensionScores(BaseModel):
+    temperature: float | None = None
+    charging: float | None = None
+    electrical: float | None = None
+    connectivity: float | None = None
+    operational: float | None = None
+
+
+class AssetDetail(AssetSummary):
+    """Asset 360 screen: summary + health breakdown + risk/recommendation detail."""
+
+    dimension_scores: DimensionScores | None = None
+    detected_signals: list[str] = []
+    sla: str | None = None
+    business_impact: str | None = None
+    suggested_checks: list[str] = []
+    risk_note: str | None = None
+
+
+class BatterySummary(BaseModel):
+    """One row of a battery risk list / 'Top At Risk Batteries' table.
+    Battery-level scoring (ai/engines/battery_*.py) is a separate pipeline
+    from the dock-level asset scoring above - a battery moves between docks
+    via swaps, so its health follows the battery_id, not whichever dock it's
+    currently plugged into. See ai/features/battery_engineering.py."""
+
+    battery_id: str
+    health_score: float | None = None
+    health_classification: str | None = None
+    anomaly_score: float | None = None
+    anomaly_severity: str | None = None
+    risk_score: float | None = None
+    risk_category: str | None = None
+    priority: str | None = None
+    likely_issue: str | None = None
+    prediction_window: str | None = None
+    scored_at: str | None = None  # when this row's score was last computed
+
+
+class BatteryDimensionScores(BaseModel):
+    thermal: float | None = None
+    cell_balance: float | None = None
+    capacity: float | None = None
+    charging_electrical: float | None = None
+    operational: float | None = None
+
+
+class BatteryDetail(BatterySummary):
+    dimension_scores: BatteryDimensionScores | None = None
+    detected_signals: list[str] = []
+    sla: str | None = None
+    business_impact: str | None = None
+    suggested_checks: list[str] = []
+    risk_note: str | None = None
+
+
+class TelemetryPoint(BaseModel):
+    date: str
+    charger_temperature_mean: float | None = None
+    charging_duration_mean: float | None = None
+    output_current_mean: float | None = None
+    efficiency_mean: float | None = None
+    offline_rate: float | None = None
+    swap_success_rate: float | None = None
+    alert_count: float | None = None
+
+
+class BatteryTelemetryPoint(BaseModel):
+    """Battery equivalent of TelemetryPoint, for a single battery's Asset
+    360-style trend chart (POC-07 §11 Screen 3, at battery granularity).
+    Different field set from TelemetryPoint - a battery has no charger
+    temperature or offline_rate of its own (those are the dock/charger's
+    telemetry) but does have cell-balance and state-of-health, which no dock
+    metric captures. See get_battery_telemetry() in backend/repository.py."""
+
+    date: str
+    battery_temperature_mean: float | None = None
+    charging_duration_mean: float | None = None
+    efficiency_mean: float | None = None
+    output_current_std: float | None = None
+    soh_mean: float | None = None
+    cell_voltage_delta_mean: float | None = None
+    swap_success_rate: float | None = None
+
+
+class EventItem(BaseModel):
+    timestamp: str | None = None
+    category: str
+    severity: str | None = None
+    description: str | None = None
+
+
+class OperationsSummary(BaseModel):
+    """Command Center KPI row."""
+
+    total_assets: int
+    healthy: int
+    at_risk: int
+    critical: int
+    predicted_risk: int
+    active_incidents: int
+    offline: int
+
+
+class RiskListItem(BaseModel):
+    """Predictive Operations screen row."""
+
+    asset_id: str
+    location: str | None = None
+    risk_score: float
+    risk_category: str
+    likely_issue: str | None = None
+    business_impact: str | None = None
+    priority: str
+    scored_at: str | None = None  # when this row's score was last computed
+
+
+class RecommendationItem(BaseModel):
+    asset_id: str
+    priority: str
+    sla: str
+    business_impact: str
+    likely_issue: str | None = None
+    suggested_checks: list[str]
+    risk_score: float
+    risk_category: str
+
+
+class FieldActionCreateRequest(BaseModel):
+    asset_id: str
+
+
+class FieldActionResponse(BaseModel):
+    action_id: str
+    asset_id: str
+    likely_issue_code: str | None = None
+    likely_issue: str | None = None
+    priority: str
+    sla: str
+    business_impact: str
+    suggested_checks: list[str]
+    risk_score: float
+    risk_category: str
+    status: str
+    created_at_utc: str
+
+
+class CopilotContextRequest(BaseModel):
+    question: str
+    asset_id: str | None = None
+
+
+class CopilotContextResponse(BaseModel):
+    """
+    Structured data only — NOT a natural-language answer. Per POC-08
+    architecture (§12.1) the LLM must never compute risk itself; this is the
+    "Tool/API Layer -> Structured Result" step. See CopilotAskResponse for
+    the LLM-explained version.
+    """
+
+    question: str
+    asset_id: str | None = None
+    context: dict[str, Any]
+    note: str
+
+
+class CopilotAskRequest(BaseModel):
+    question: str
+    asset_id: str | None = None  # omit to auto-resolve from the question text
+
+
+class DemoScenario(BaseModel):
+    code: str
+    label: str
+
+
+class DatasetInfo(BaseModel):
+    """A named raw-CSV dataset under data/raw_datasets/ - a genuinely
+    different source, not a variant of the same one (that's /demo/inject)."""
+
+    name: str
+    path: str
+
+
+class DemoResetRequest(BaseModel):
+    # Omit (or leave null) to use settings.default_dataset ("normal_operations").
+    dataset: str | None = None
+
+
+class DemoResetResponse(BaseModel):
+    reset_at_utc: str
+    dataset: str | None = None
+    raw_data_dir: str
+    asset_count: int
+    cleared_field_actions: bool
+    health_summary: dict[str, int]
+    risk_summary: dict[str, int]
+    battery_count: int
+    battery_health_summary: dict[str, int]
+    battery_risk_summary: dict[str, int]
+    station_count: int
+    station_health_summary: dict[str, int]
+    station_risk_summary: dict[str, int]
+
+
+class DemoInjectRequest(BaseModel):
+    asset_id: str  # a dock asset_id (e.g. "QIS-001-05"), or with kind="battery" a battery_id (e.g. "BAT00994")
+    scenario: str  # cooling | charging | connectivity | station_performance
+    severity: str = "HIGH"  # LOW | MEDIUM | HIGH | CRITICAL
+    duration_days: int = 5  # 1-7, clamped server-side
+    kind: str = "dock"  # dock (default) | battery - see ai/demo/orchestration.py's inject_scenario()
+
+
+class DemoInjectResponse(BaseModel):
+    asset_id: str
+    kind: str
+    scenario: str
+    scenario_label: str
+    severity: str
+    duration_days: int
+    metrics_perturbed: list[str]
+    health_score: float
+    health_classification: str
+    anomaly_score: float
+    anomaly_severity: str
+    risk_score: float
+    risk_category: str
+    likely_issue: str | None = None
+    priority: str
+
+
+class DemoApplyPackRequest(BaseModel):
+    csv_path: str | None = None  # defaults to data/demo/scenario_pack.csv
+
+
+class DemoApplyPackResponse(BaseModel):
+    applied: list[DemoInjectResponse]
+    errors: list[dict[str, str]]
+
+
+class CopilotAskResponse(BaseModel):
+    """
+    Full Copilot answer (§12.2): a natural-language explanation grounded in
+    `context`, which is always returned alongside it so the source data is
+    visible (§12.3's "show source data behind recommendations" guardrail).
+    `answer` is null (not an error) when no LLM is configured or the call
+    failed — `context` on its own is still a valid, useful response.
+    """
+
+    question: str
+    resolved_asset_ids: list[str]
+    answer: str | None
+    llm_used: bool
+    note: str
+    context: dict[str, Any]
+
+
+# ---------------------------------------------------------------------------
+# Fleet-wide: stations, chargers, battery fleet summary, alerts, failure
+# reasons, and the Command Center dashboard aggregator.
+# ---------------------------------------------------------------------------
+
+
+class ChargerStatus(BaseModel):
+    charger_id: str
+    # Fleet-unique "<station_id>-<charger_id>" - charger_id alone repeats
+    # across stations, so this is the key /chargers/{charger_uid} expects.
+    charger_uid: str | None = None
+    dock_id: str | None = None
+    station_id: str | None = None
+    location: str | None = None  # "City, State" - see ai/reference.py
+    online: bool
+    faulty: bool
+    last_seen: str | None = None
+
+    # The asset's own predictive score (see the *_scores endpoints for the
+    # same fields standalone). Null for an asset the engine could not score.
+    health_score: float | None = None
+    health_classification: str | None = None
+    anomaly_score: float | None = None
+    anomaly_severity: str | None = None
+    risk_score: float | None = None
+    risk_category: str | None = None
+    priority: str | None = None
+    likely_issue: str | None = None
+    prediction_window: str | None = None
+    scored_at: str | None = None
+
+
+class ChargersSummary(BaseModel):
+    total: int
+    online: int
+    offline: int
+    faulty: int
+
+
+class StationOverview(BaseModel):
+    station_id: str
+    location: str | None = None  # "City, State" - see ai/reference.py
+    dock_count: int
+    chargers_online: int
+    chargers_offline: int
+    online: bool
+    # Mean of THIS station's docks' scores - a rollup of its parts. Distinct
+    # from `health_score` below, which is the station engine's own score for
+    # the station as a single asset. They will not match and neither is
+    # derived from the other.
+    avg_health_score: float | None = None
+    healthy_docks: int
+    watch_docks: int
+    at_risk_docks: int
+    critical_docks: int
+    high_risk_docks: int
+
+    # The asset's own predictive score (see the *_scores endpoints for the
+    # same fields standalone). Null for an asset the engine could not score.
+    health_score: float | None = None
+    health_classification: str | None = None
+    anomaly_score: float | None = None
+    anomaly_severity: str | None = None
+    risk_score: float | None = None
+    risk_category: str | None = None
+    priority: str | None = None
+    likely_issue: str | None = None
+    prediction_window: str | None = None
+    scored_at: str | None = None
+
+
+class StationDimensionScores(BaseModel):
+    throughput: float | None = None
+    charging: float | None = None
+    environment: float | None = None
+    reliability: float | None = None
+
+
+class StationScoreSummary(BaseModel):
+    """One row of the station risk-ranked list - the station's own
+    predictive score (ai/engines/station_*.py), as opposed to StationOverview
+    above which is a physical rollup of that station's docks/chargers."""
+
+    station_id: str
+    location: str | None = None  # "City, State" - see ai/reference.py
+    health_score: float | None = None
+    health_classification: str | None = None
+    anomaly_score: float | None = None
+    anomaly_severity: str | None = None
+    risk_score: float | None = None
+    risk_category: str | None = None
+    priority: str | None = None
+    likely_issue: str | None = None
+    prediction_window: str | None = None
+    scored_at: str | None = None  # when this row's score was last computed
+
+
+class StationScoreDetail(StationScoreSummary):
+    dimension_scores: StationDimensionScores | None = None
+    detected_signals: list[str] = []
+    sla: str | None = None
+    business_impact: str | None = None
+    suggested_checks: list[str] = []
+    risk_note: str | None = None
+
+
+class StationsSummary(BaseModel):
+    total: int
+    online: int
+    offline: int
+
+
+class BatteryFleetSummary(BaseModel):
+    """Overall Health Score + Asset Health Distribution + AI Risk Summary,
+    all computed at battery granularity. `maintenance_due` is intentionally
+    absent - no maintenance-schedule data source exists yet (see
+    high_risk_count/predicted_failure_count docstring in repository.py)."""
+
+    overall_health_score: float | None = None
+    overall_health_classification: str | None = None
+    total: int
+    healthy: int
+    watch: int
+    at_risk: int
+    critical: int
+    offline: int
+    high_risk_count: int
+    predicted_failure_count: int
+
+
+class FleetAlert(BaseModel):
+    timestamp: str | None = None
+    category: str  # CHARGER_FAULT | BMS_FAULT | STATION_ALERT | SWAP_FAILURE
+    severity: str
+    entity_type: str  # charger | battery | station
+    entity_id: str | None = None
+    station_id: str | None = None
+    description: str | None = None
+
+
+class FailureReason(BaseModel):
+    reason: str
+    count: int
+    percent: float
+
+
+class DistributionBucket(BaseModel):
+    count: int
+    percent: float
+
+
+class AssetTypeHealthDistribution(BaseModel):
+    """One asset class's slice of AssetHealthDistribution.by_asset_type -
+    e.g. the "battery" entry from get_battery_health_distribution()."""
+
+    total: int
+    healthy: DistributionBucket
+    warning: DistributionBucket
+    critical: DistributionBucket
+    offline: DistributionBucket
+
+
+class AssetHealthDistribution(BaseModel):
+    """Dashboard 'Asset Health Distribution' donut, pooled across every
+    asset class in the sample data (battery, charger, station) - see
+    get_fleet_health_distribution() in backend/repository.py.
+    `by_asset_type` carries the per-class counts behind the pooled total."""
+
+    total: int
+    as_of: str | None = None  # when the underlying scores were last computed
+    healthy: DistributionBucket
+    warning: DistributionBucket
+    critical: DistributionBucket
+    offline: DistributionBucket
+    by_asset_type: dict[str, AssetTypeHealthDistribution]
+
+
+class RiskSummaryMetric(BaseModel):
+    count: int
+    percent: float
+    note: str | None = None
+
+
+class AssetTypeRiskSummary(BaseModel):
+    """One asset class's slice of AIRiskSummary.by_asset_type - e.g. the
+    "battery" entry from get_battery_risk_summary(). Unlike the top-level
+    metric, no per-metric `note` here - see AIRiskSummary.maintenance_due
+    for the single explanatory note covering every asset type."""
+
+    total: int
+    high_risk_assets: DistributionBucket
+    maintenance_due: DistributionBucket
+    predicted_failures: DistributionBucket
+
+
+class AIRiskSummary(BaseModel):
+    """Dashboard 'AI Risk Summary (Next 24 Hrs)' tile, pooled across every
+    asset class in the sample data (battery, charger, station) - see
+    get_fleet_risk_summary() in backend/repository.py. `maintenance_due` is
+    an approximation, not a real maintenance-schedule figure - see its
+    `note`. `by_asset_type` carries the per-class counts behind the pooled
+    total."""
+
+    total: int
+    window: str
+    as_of: str | None = None  # when the underlying scores were last computed
+    high_risk_assets: RiskSummaryMetric
+    maintenance_due: RiskSummaryMetric
+    predicted_failures: RiskSummaryMetric
+    by_asset_type: dict[str, AssetTypeRiskSummary]
+
+
+class BatteryHealthTrendPoint(BaseModel):
+    """One day of the 'Battery Health Trend (Overall)' line chart. See
+    get_battery_health_trend() in backend/repository.py."""
+
+    date: str
+    total: int
+    healthy_count: int
+    healthy_percent: float | None = None
+    warning_count: int
+    warning_percent: float | None = None
+    critical_count: int
+    critical_percent: float | None = None
+
+
+class PredictiveWarning(BaseModel):
+    """One row of the cross-fleet Predictive Warnings feed - spans every
+    asset type in the sample data (Station, Dock, Charger, Battery), not
+    just batteries/chargers. See get_predictive_warnings() in
+    backend/repository.py."""
+
+    asset_type: str  # STATION | DOCK | CHARGER | BATTERY
+    asset_id: str
+    location: str | None = None
+    risk_score: float
+    risk_category: str
+    priority: str
+    likely_issue: str | None = None
+    prediction_window: str | None = None
+    scored_at: str | None = None  # when this row's score was last computed
+
+
+class DashboardCommandCenter(BaseModel):
+    """Everything Screen 1 needs in one call. A thin bundle over the
+    individual endpoints below it, not a separate computation - see
+    get_dashboard_command_center() in backend/repository.py."""
+
+    stations: StationsSummary
+    chargers: ChargersSummary
+    batteries: BatteryFleetSummary
+    asset_health_distribution: AssetHealthDistribution
+    ai_risk_summary: AIRiskSummary
+    battery_health_trend: list[BatteryHealthTrendPoint]
+    top_critical_alerts: list[FleetAlert]
+    top_at_risk_batteries: list[BatterySummary]
+    top_failure_reasons: list[FailureReason]
+
+
+# ---------------------------------------------------------------------------
+# Charger scoring (ai/engines/charger_*.py) - the charger UNIT's own score,
+# distinct from ChargerStatus above (raw comms/fault state) and from the
+# dock-level asset score. See ai/features/charger_engineering.py for why the
+# two are deliberately separate engines despite charger:dock being 1:1.
+# ---------------------------------------------------------------------------
+
+
+class ChargerDimensionScores(BaseModel):
+    thermal: float | None = None
+    power_delivery: float | None = None
+    efficiency: float | None = None
+    supply: float | None = None
+    reliability: float | None = None
+
+
+class ChargerCurrentBattery(BaseModel):
+    battery_id: str
+    charger_status: str | None = None
+    charging_soc_percent: float | None = None
+    last_seen: str | None = None
+    health_score: float | None = None
+    health_classification: str | None = None
+
+
+class ChargerBatteryHistoryEntry(BaseModel):
+    battery_id: str
+    charger_status: str | None = None
+    charging_soc_percent: float | None = None
+    last_seen: str | None = None
+
+
+class ChargerScoreSummary(BaseModel):
+    """One row of the charger risk-ranked list. `charger_uid` is the
+    fleet-unique "<station_id>-<charger_id>" key the scoring engines use -
+    `charger_id` alone repeats across stations."""
+
+    charger_uid: str
+    charger_id: str | None = None
+    station_id: str | None = None
+    dock_id: str | None = None
+    location: str | None = None  # "City, State" - see ai/reference.py
+    online: bool = False
+    faulty: bool = False
+    health_score: float | None = None
+    health_classification: str | None = None
+    anomaly_score: float | None = None
+    anomaly_severity: str | None = None
+    risk_score: float | None = None
+    risk_category: str | None = None
+    priority: str | None = None
+    likely_issue: str | None = None
+    prediction_window: str | None = None
+    scored_at: str | None = None
+
+
+class ChargerScoreDetail(ChargerScoreSummary):
+    # False for a charger that has never produced a telemetry row - it is
+    # registered and counted (as offline) but has no baseline to score
+    # against, so every score field above is null by fact, not by error.
+    scored: bool = True
+    dimension_scores: ChargerDimensionScores | None = None
+    detected_signals: list[str] = []
+    sla: str | None = None
+    business_impact: str | None = None
+    suggested_checks: list[str] = []
+    risk_note: str | None = None
+    current_battery: ChargerCurrentBattery | None = None
+
+
+# ---------------------------------------------------------------------------
+# Battery <-> station / dock / charger linkage
+# ---------------------------------------------------------------------------
+
+
+class BatteryPlacement(BaseModel):
+    station_id: str | None = None
+    location: str | None = None
+    dock_id: str | None = None
+    charger_id: str | None = None
+    charger_uid: str | None = None
+    battery_status: str | None = None
+    soc_percent: float | None = None
+    soh_percent: float | None = None
+    last_seen: str | None = None
+
+
+class LinkedChargerHealth(BaseModel):
+    charger_uid: str
+    health_score: float | None = None
+    health_classification: str | None = None
+    risk_score: float | None = None
+    risk_category: str | None = None
+    online: bool = False
+    faulty: bool = False
+
+
+class LinkedBatteryHealth(BaseModel):
+    health_score: float | None = None
+    health_classification: str | None = None
+
+
+class SwapHistoryEntry(BaseModel):
+    swap_id: str | None = None
+    timestamp: str | None = None
+    station_id: str | None = None
+    location: str | None = None
+    dock_id: str | None = None
+    charger_id: str | None = None
+    charger_uid: str | None = None
+    swap_status: str | None = None
+    failure_reason: str | None = None
+    # ACCEPTED = this pack came in and went onto a charger;
+    # RELEASED = this pack was handed out to the rider.
+    role: str | None = None
+
+
+class BatteryLinkage(BaseModel):
+    battery_id: str
+    battery_health: LinkedBatteryHealth | None = None
+    current_placement: BatteryPlacement
+    # The charger this battery is sitting on, scored - so "the battery is
+    # degrading" can be read against "...on a charger that is also degrading".
+    current_charger_health: LinkedChargerHealth | None = None
+    recent_swaps: list[SwapHistoryEntry] = []
+
+
+class StationBattery(BaseModel):
+    battery_id: str
+    dock_id: str | None = None
+    charger_id: str | None = None
+    charger_uid: str | None = None
+    battery_status: str | None = None
+    soc_percent: float | None = None
+    soh_percent: float | None = None
+    health_score: float | None = None
+    health_classification: str | None = None
+    risk_score: float | None = None
+    risk_category: str | None = None
+    priority: str | None = None
+    last_seen: str | None = None

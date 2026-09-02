@@ -1,0 +1,26 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+.env
+
+# Processed data (regeneratable)
+data/processed/
+
+# Full-size local dev dataset (429MB raw, ~1.2M rows/table) - never meant to
+# ship; see .dockerignore's note and scripts/generate_multi_station_dataset.py.
+# data/raw_datasets/multi_station_cloud (the deploy-sized variant) is tracked.
+data/raw_datasets/multi_station/
+
+# IDE / OS
+.DS_Store
+.idea/
+.vscode/
+
+# Word temp files
+~$*
+
+# Databricks
+.databricks/

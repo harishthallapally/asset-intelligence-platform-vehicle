@@ -1,0 +1,42 @@
+{
+  "asset_id": "QIS-DEMO-COOLING",
+  "station_id": "QIS-DEMO",
+  "location": "QIS-DEMO (synthetic - for UI testing only)",
+  "asset_type": "QIS_DOCK",
+  "operational_status": "ACTIVE",
+  "health_score": 74.1,
+  "health_classification": "AT_RISK",
+  "anomaly_score": 100.0,
+  "anomaly_severity": "CRITICAL",
+  "risk_score": 70.4,
+  "risk_category": "HIGH",
+  "priority": "P2",
+  "likely_issue": "Cooling subsystem degradation",
+  "prediction_window": "72 hours",
+  "dimension_scores": {
+    "temperature": 74.8,
+    "charging": 64.5,
+    "electrical": 51.5,
+    "connectivity": 92.3,
+    "operational": 98.9
+  },
+  "detected_signals": [
+    "Temperature increasing",
+    "Charging duration increasing",
+    "Current variability increasing",
+    "Temperature trend rising",
+    "Charging duration trend rising",
+    "Current instability trend rising"
+  ],
+  "sla": "Within 24 hours",
+  "business_impact": "Medium",
+  "suggested_checks": [
+    "Inspect cooling fan",
+    "Check thermal sensor",
+    "Inspect cooling path/airflow",
+    "Check charging module for heat-related wear",
+    "Review recent error codes"
+  ],
+  "risk_note": "Predictive risk / early warning estimate based on current health and anomaly signals. This is not a confirmed failure prediction.",
+  "scored_at": null
+}

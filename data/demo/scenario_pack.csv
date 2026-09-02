@@ -1,0 +1,17 @@
+asset_id,kind,scenario,severity,duration_days
+QIS-001-01,dock,cooling,HIGH,7
+QIS-001-02,dock,charging,HIGH,7
+QIS-001-03,dock,station_performance,HIGH,7
+QIS-001-04,dock,charging,HIGH,7
+QIS-001-05,dock,cooling,HIGH,7
+QIS-001-06,dock,charging,MEDIUM,7
+QIS-001-07,dock,connectivity,MEDIUM,7
+QIS-001-08,dock,station_performance,MEDIUM,7
+QIS-001-09,dock,cooling,MEDIUM,7
+QIS-001-10,dock,connectivity,MEDIUM,7
+QIS-001-11,dock,connectivity,LOW,7
+QIS-001-12,dock,cooling,LOW,7
+QIS-001-13,dock,station_performance,LOW,7
+QIS-001-14,dock,station_performance,LOW,7
+QIS-001-15,dock,station_performance,LOW,7
+BAT00994,battery,charging,HIGH,5

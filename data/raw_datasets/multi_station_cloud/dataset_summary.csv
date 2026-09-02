@@ -1,0 +1,6 @@
+file,rows,purpose
+station_dock_master.csv,390,Physical station/dock/charger master data
+swap_records.csv,92331,One row per battery swap
+charger_data.csv,279552,Charger time-series telemetry
+battery_data.csv,279552,Battery/BMS time-series telemetry
+peripheral_data.csv,106216,"HVAC, door and alert events/telemetry"

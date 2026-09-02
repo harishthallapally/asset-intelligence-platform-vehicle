@@ -1,0 +1,18 @@
+.venv
+.git
+.claude
+__pycache__
+*.pyc
+.DS_Store
+.env
+data/processed
+# Full-size local dev dataset (429MB raw, ~1.2M rows/table) - OOM-killed a
+# 1GB Railway container even after the ai/ingestion CSV_DTYPES memory fix.
+# data/raw_datasets/multi_station_cloud (90-minute interval instead of 40,
+# ~192MB) is what ships in a deployed image instead - see
+# scripts/generate_multi_station_dataset.py's module docstring.
+data/raw_datasets/multi_station
+docs/sample_data
+docs/pitch
+*.docx
+~$*
