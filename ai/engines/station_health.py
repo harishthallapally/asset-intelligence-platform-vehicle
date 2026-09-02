@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import pandas as pd
 
+from ai.asset_config import resolve_health_weights
 from ai.engines.health import MetricCheck, compute_dimension_health_scores
 
 STATION_HEALTH_WEIGHTS = {
@@ -50,6 +51,10 @@ def compute_station_health_scores(
     column (same convention as the battery pipeline), so this just renames
     the output back to `station_id`."""
     result = compute_dimension_health_scores(
-        scoring_features, baselines, id_col="asset_id", weights=STATION_HEALTH_WEIGHTS, checks=STATION_HEALTH_CHECKS
+        scoring_features,
+        baselines,
+        id_col="asset_id",
+        weights=resolve_health_weights("station", STATION_HEALTH_WEIGHTS),
+        checks=STATION_HEALTH_CHECKS,
     )
     return result.rename(columns={"asset_id": "station_id"})

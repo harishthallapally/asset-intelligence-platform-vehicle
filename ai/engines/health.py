@@ -5,6 +5,7 @@ from dataclasses import dataclass
 import numpy as np
 import pandas as pd
 
+from ai.asset_config import resolve_health_weights
 from ai.engines.scoring_utils import classify_health, deviation_penalty_vectorized, z_score_vectorized
 
 # Weights from requirements (POC-03)
@@ -145,5 +146,9 @@ def compute_health_scores(
     baselines: pd.DataFrame,
 ) -> pd.DataFrame:
     return compute_dimension_health_scores(
-        scoring_features, baselines, id_col="asset_id", weights=HEALTH_WEIGHTS, checks=HEALTH_CHECKS
+        scoring_features,
+        baselines,
+        id_col="asset_id",
+        weights=resolve_health_weights("dock", HEALTH_WEIGHTS),
+        checks=HEALTH_CHECKS,
     )
