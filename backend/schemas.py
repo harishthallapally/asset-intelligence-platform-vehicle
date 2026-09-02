@@ -8,13 +8,31 @@ from pydantic import BaseModel
 
 
 class AssetSummary(BaseModel):
-    """One row of the Command Center risk list / Network view / asset list."""
+    """One row of the Command Center risk list / Network view / asset list.
+
+    Shaped as the common asset model (Phase 1 addendum §4, ai/asset_model.py)
+    so a QIS dock and a 2W EV are the same object to every consumer that only
+    wants to list, filter or rank assets. The registry block is identical
+    across asset types; `station_id` is a QIS extension and is null for
+    vehicles. §4's `risk_level` is served as the pre-existing `risk_category`,
+    and §4's `operational_state` as `operational_status` - the same values
+    under the names the API already publishes.
+    """
 
     asset_id: str
-    station_id: str | None = None
-    location: str | None = None
     asset_type: str | None = None
+    asset_sub_type: str | None = None
+    manufacturer: str | None = None
+    model: str | None = None
+    location: str | None = None
+    latitude: float | None = None
+    longitude: float | None = None
+    installation_date: str | None = None
+    commissioning_date: str | None = None
+    status: str | None = None
     operational_status: str | None = None
+    last_seen: str | None = None
+    station_id: str | None = None
     health_score: float | None = None
     health_classification: str | None = None
     anomaly_score: float | None = None

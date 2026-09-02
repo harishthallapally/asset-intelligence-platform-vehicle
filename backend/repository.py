@@ -18,6 +18,7 @@ from datetime import date, datetime
 
 import pandas as pd
 
+from ai.asset_model import COMMON_ASSET_COLUMNS
 from ai.datastore import load_processed_table
 from ai.engines.battery_health import compute_battery_health_scores
 from ai.engines.field_actions import create_field_action, list_field_actions
@@ -51,12 +52,27 @@ OFFLINE_RATE_THRESHOLD = 0.05
 
 IMPACT_ORDER = {"High": 0, "Medium": 1, "Low": 2}
 
+# The common asset model (§4) as the API serves it: ai/asset_model.py's
+# COMMON_ASSET_COLUMNS registry block, plus the derived scores joined on at
+# read time. §4's `risk_level` is the existing `risk_category` under its
+# established name (LOW/MODERATE/HIGH/CRITICAL) - not duplicated under a
+# second key. `station_id` stays in the list as a QIS extension column: it is
+# null for every non-QIS asset and no generic consumer may rely on it.
 ASSET_SUMMARY_COLUMNS = [
     "asset_id",
-    "station_id",
-    "location",
     "asset_type",
+    "asset_sub_type",
+    "manufacturer",
+    "model",
+    "location",
+    "latitude",
+    "longitude",
+    "installation_date",
+    "commissioning_date",
+    "status",
     "operational_status",
+    "last_seen",
+    "station_id",
     "health_score",
     "health_classification",
     "anomaly_score",
@@ -150,7 +166,14 @@ def get_asset_overview() -> pd.DataFrame:
     if master.empty:
         return pd.DataFrame(columns=ASSET_SUMMARY_COLUMNS)
 
-    df = master[["asset_id", "station_id", "dock_id", "charger_id", "asset_type", "location", "operational_status"]].copy()
+    # Whatever of the common model this dataset's asset_master actually has,
+    # plus the QIS extension columns. station_id is served (it is in
+    # ASSET_SUMMARY_COLUMNS); dock_id/charger_id are not - they are joined on
+    # by get_asset_events() and the charger linkage helpers, never returned.
+    master_cols = [
+        c for c in COMMON_ASSET_COLUMNS + ["station_id", "dock_id", "charger_id"] if c in master.columns
+    ]
+    df = master[master_cols].copy()
 
     health = _safe_load("asset_health_scores")
     if not health.empty:

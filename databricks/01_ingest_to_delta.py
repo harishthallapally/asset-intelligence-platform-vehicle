@@ -69,8 +69,13 @@ SELECT
   station_id,
   dock_id,
   charger_id,
-  'QIS_DOCK' AS asset_type,
+  -- Common asset model (Phase 1 addendum §4): asset_type is the FAMILY,
+  -- the old flat 'QIS_DOCK' value is now the sub-type. Mirrors
+  -- build_asset_master() in ai/ingestion/pipeline.py.
+  'QIS' AS asset_type,
+  'QIS_DOCK' AS asset_sub_type,
   station_id AS location,
+  'ACTIVE' AS status,
   row_number,
   dock_position,
   dock_status AS operational_status
