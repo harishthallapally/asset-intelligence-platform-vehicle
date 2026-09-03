@@ -54,6 +54,10 @@ from ai.engines.station_anomaly import compute_station_anomaly_scores
 from ai.engines.station_health import compute_station_health_scores
 from ai.engines.station_recommendations import compute_station_recommendations
 from ai.engines.station_risk import compute_station_predictive_risk
+from ai.engines.vehicle_anomaly import compute_vehicle_anomaly_scores
+from ai.engines.vehicle_health import compute_vehicle_health_scores
+from ai.engines.vehicle_recommendations import compute_vehicle_recommendations
+from ai.engines.vehicle_risk import compute_vehicle_predictive_risk
 from ai.features.baselines import (
     BASELINE_METRICS,
     TREND_METRICS,
@@ -67,6 +71,8 @@ from ai.features.battery_pipeline import BATTERY_MAX_METRICS
 from ai.features.charger_engineering import CHARGER_BASELINE_METRICS
 from ai.features.charger_engineering import TREND_METRICS as CHARGER_TREND_METRICS
 from ai.features.charger_pipeline import CHARGER_MAX_METRICS
+from ai.features.vehicle_engineering import TREND_METRICS as VEHICLE_TREND_METRICS
+from ai.features.vehicle_engineering import VEHICLE_BASELINE_METRICS, VEHICLE_MAX_METRICS
 from ai.features.pipeline import write_parquet
 from ai.features.station_engineering import STATION_BASELINE_METRICS, STATION_MAX_METRICS
 from ai.features.station_engineering import TREND_METRICS as STATION_TREND_METRICS
@@ -146,6 +152,26 @@ INCREMENTAL_TARGETS: dict[str, dict] = {
         "compute_anomaly": compute_station_anomaly_scores,
         "compute_risk": compute_station_predictive_risk,
         "compute_recommendations": compute_station_recommendations,
+    },
+    "vehicle": {
+        "daily_features_table": "vehicle_daily_features",
+        "baselines_table": "vehicle_baselines",
+        "scoring_features_table": "vehicle_scoring_features",
+        "health_table": "vehicle_health_scores",
+        "anomaly_table": "vehicle_anomaly_scores",
+        "risk_table": "vehicle_predictive_risk",
+        "recommendations_table": "vehicle_recommendations",
+        # A vehicle's score tables key on asset_id, unlike battery/station -
+        # §5 names the telemetry id column asset_id, so nothing is ever
+        # renamed on the way out of the vehicle engines.
+        "id_col": "asset_id",
+        "baseline_metrics": VEHICLE_BASELINE_METRICS,
+        "trend_metrics": VEHICLE_TREND_METRICS,
+        "max_metrics": VEHICLE_MAX_METRICS,
+        "compute_health": compute_vehicle_health_scores,
+        "compute_anomaly": compute_vehicle_anomaly_scores,
+        "compute_risk": compute_vehicle_predictive_risk,
+        "compute_recommendations": compute_vehicle_recommendations,
     },
 }
 

@@ -59,6 +59,13 @@ TREND_SIGNALS = [
 ]
 
 
+# Reference number of checks to average over, matching the dock/battery
+# engines' total check counts (~13 and ~12) so this engine's larger check set
+# does not dilute its scores. See the aggregation in
+# compute_vehicle_anomaly_scores().
+ANOMALY_REFERENCE_BREADTH = 13
+
+
 def compute_vehicle_anomaly_scores(
     scoring_features: pd.DataFrame,
     baselines: pd.DataFrame,
@@ -104,7 +111,19 @@ def compute_vehicle_anomaly_scores(
                 components.append(slope / threshold)
 
         if components:
-            raw = sum(components) / len(components)
+            # Normalize by a FIXED reference breadth, not len(components).
+            # This engine evaluates 22 checks (14 point + 8 trend) against §5's
+            # broad telemetry, versus ~13 for the dock engine - and a plain
+            # mean over all evaluated checks penalizes a vehicle for monitoring
+            # MORE signals: a single scenario fires ~4-5 checks, so dividing by
+            # 22 instead of ~13 roughly halves the score and a battery-thermal
+            # injection that reaches risk 71 on a dock lands at 26 on a vehicle
+            # for the identical shift. Dividing by a reference breadth equal to
+            # the dock/battery check count makes a vehicle's anomaly directly
+            # comparable per-signal; the clamp still caps a genuinely
+            # multi-system failure at 100. Measured: normal fleet stays ~5
+            # (LOW) while the four §7-§10 cohorts land 46-80.
+            raw = sum(components) / ANOMALY_REFERENCE_BREADTH
             anomaly_score = clamp(min(100.0, raw * 20.0))
         else:
             anomaly_score = 0.0

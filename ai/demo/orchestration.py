@@ -64,15 +64,27 @@ from ai.engines.station_pipeline import (
     run_station_predictive_risk,
     run_station_recommendations,
 )
+from ai.engines.vehicle_health import VEHICLE_HEALTH_CHECKS
+from ai.engines.vehicle_pipeline import (
+    run_vehicle_health_and_anomaly_scoring,
+    run_vehicle_predictive_risk,
+    run_vehicle_recommendations,
+)
 from ai.features.battery_pipeline import compute_and_write_battery_features, run_battery_feature_engineering
 from ai.features.charger_pipeline import compute_and_write_charger_features, run_charger_feature_engineering
 from ai.features.pipeline import compute_and_write_features, run_feature_engineering
 from ai.features.station_pipeline import compute_and_write_station_features, run_station_feature_engineering
+from ai.features.vehicle_pipeline import compute_and_write_vehicle_features, run_vehicle_feature_engineering
 from ai.ingestion.pipeline import run_ingestion
 from ai.ingestion.schemas import CSV_FILES
 from ai.memory_utils import release_memory_to_os
 
 REQUIRED_CSV_FILES = list(CSV_FILES.values())
+
+# Must match compute_latest_window()'s default window_days (ai/features/
+# baselines.py). Used only to tell an operator whether a placed injection
+# window actually overlaps what the engines score - see inject_scenario().
+SCORING_WINDOW_DAYS = 7
 
 
 def list_datasets(datasets_dir: Path) -> list[dict]:
@@ -211,6 +223,15 @@ def reset_demo(raw_data_dir: Path, processed_data_dir: Path, dataset_name: str |
     run_charger_recommendations(processed_data_dir)
     release_memory_to_os()
 
+    # 2W EV. Every stage is a no-op on a dataset with no vehicle tables (see
+    # ai/features/vehicle_pipeline.py), so this runs unconditionally and the
+    # four QIS-only datasets reset exactly as before.
+    vehicle_feature_result = run_vehicle_feature_engineering(processed_data_dir)
+    vehicle_scoring_result = run_vehicle_health_and_anomaly_scoring(processed_data_dir)
+    vehicle_risk_result = run_vehicle_predictive_risk(processed_data_dir)
+    run_vehicle_recommendations(processed_data_dir)
+    release_memory_to_os()
+
     field_actions_path = processed_data_dir / "field_actions.parquet"
     cleared_field_actions = field_actions_path.exists()
     if cleared_field_actions:
@@ -239,6 +260,19 @@ def reset_demo(raw_data_dir: Path, processed_data_dir: Path, dataset_name: str |
         .value_counts()
         .to_dict(),
         "charger_risk_summary": charger_risk_result["risk"]["risk_category"].value_counts().to_dict(),
+        # Zero / empty on a dataset with no vehicles rather than absent, so a
+        # client can render the same response shape for every dataset.
+        "vehicle_count": vehicle_feature_result["vehicle_count"],
+        "vehicle_health_summary": (
+            vehicle_scoring_result["health_scores"]["classification"].value_counts().to_dict()
+            if vehicle_scoring_result.get("health_scores") is not None
+            else {}
+        ),
+        "vehicle_risk_summary": (
+            vehicle_risk_result["risk"]["risk_category"].value_counts().to_dict()
+            if vehicle_risk_result.get("risk") is not None
+            else {}
+        ),
     }
 
 
@@ -250,6 +284,9 @@ def reset_demo(raw_data_dir: Path, processed_data_dir: Path, dataset_name: str |
 # ai/features/battery_engineering.py's module docstring) so inject_scenario()'s
 # own perturbation logic below needs no kind-specific branching at all.
 ID_COLUMN_BY_KIND = {
+    # A vehicle's score tables key on asset_id, like the dock's - §5 names the
+    # telemetry id column asset_id, so no rename ever happens for this kind.
+    "vehicle": "asset_id",
     "dock": "asset_id",
     "battery": "battery_id",
     "station": "station_id",
@@ -264,6 +301,7 @@ def inject_scenario(
     severity: str = "HIGH",
     duration_days: int = 5,
     kind: str = "dock",
+    start_date: str | None = None,
 ) -> dict:
     """
     Ramps a real asset's own recent daily-feature history toward a failure
@@ -276,10 +314,24 @@ def inject_scenario(
     `kind` selects which asset type's pipeline and scenario-metric table to
     use - "dock" (default, backward compatible: `asset_id` is a dock id like
     "QIS-001-05"), "battery" (`asset_id` is actually a battery_id like
-    "BAT00994"), or "station". Reuses DRIFT_TARGETS below (already built for
-    the background live-update cycle) for the per-kind table names and
-    pipeline functions, so adding a kind here never means duplicating that
-    wiring.
+    "BAT00994"), "station", or "vehicle" (a 2W EV asset_id like
+    "EV-2W-1028"). Reuses DRIFT_TARGETS below (already built for the
+    background live-update cycle) for the per-kind table names and pipeline
+    functions, so adding a kind here never means duplicating that wiring.
+
+    `start_date` (§22: the scenario engine should allow Asset Type / Asset ID
+    / Scenario / Severity / Start Date / Duration) places the injection
+    window explicitly instead of using the asset's most recent
+    `duration_days`. Given as an ISO date, it selects the `duration_days`
+    days beginning there.
+
+    A placed window can legitimately fall OUTSIDE the 7-day scoring window
+    compute_latest_window() reads, in which case the injection is written to
+    the daily features but moves no current score - useful for staging a
+    "this began last month" narrative, and silently confusing otherwise. The
+    response therefore carries `window_start`/`window_end` and an explicit
+    `visible_in_scoring_window` flag rather than leaving the operator to
+    infer from an unchanged dashboard whether anything happened.
     """
     if kind not in DRIFT_TARGETS:
         raise ValueError(f"Unknown kind: {kind}. Choose one of {sorted(DRIFT_TARGETS)}.")
@@ -323,7 +375,34 @@ def inject_scenario(
         raise ValueError(
             f"{asset_id} only has {len(asset_rows)} days of history - need at least {duration_days}."
         )
-    tail_index = asset_rows.tail(duration_days).index
+
+    if start_date is None:
+        window_rows = asset_rows.tail(duration_days)
+    else:
+        try:
+            start = pd.to_datetime(start_date)
+        except (ValueError, TypeError) as exc:
+            raise ValueError(f"Invalid start_date: {start_date!r} - expected an ISO date.") from exc
+        available = asset_rows[asset_rows["date"] >= start]
+        if available.empty:
+            first, last = asset_rows["date"].min().date(), asset_rows["date"].max().date()
+            raise ValueError(
+                f"start_date {start.date()} is after {asset_id}'s last day of history "
+                f"({first} .. {last})."
+            )
+        window_rows = available.head(duration_days)
+        if len(window_rows) < duration_days:
+            raise ValueError(
+                f"Only {len(window_rows)} day(s) of history remain from {start.date()} for {asset_id} - "
+                f"need {duration_days}. Choose an earlier start_date or a shorter duration."
+            )
+    tail_index = window_rows.index
+
+    # The scoring window is anchored to the FLEET's latest date, not this
+    # asset's, matching compute_latest_window()'s own behaviour.
+    fleet_latest = daily_features["date"].max()
+    scoring_window_start = fleet_latest - pd.Timedelta(days=SCORING_WINDOW_DAYS - 1)
+    visible_in_scoring_window = bool(window_rows["date"].max() >= scoring_window_start)
 
     sigma = SEVERITY_SIGMA[severity]
     applied_metrics: list[str] = []
@@ -354,6 +433,18 @@ def inject_scenario(
             target = max(target, low)
         if high is not None:
             target = min(target, high)
+
+        # The ramp writes fractional values, but several vehicle metrics are
+        # integer daily counts (comm_error_count, error_count,
+        # deep_discharge_count, charge_session_count, max_gap_minutes) whose
+        # column is int64 - pandas raises rather than silently truncate a
+        # float into an int column. Widen just this column to float before
+        # writing. Harmless for the dock/battery metrics, which are already
+        # float; and a fractional injected "count" is the right thing here -
+        # these feed z-score comparisons as continuous quantities, never as
+        # literal event counts.
+        if pd.api.types.is_integer_dtype(df[metric].dtype):
+            df[metric] = df[metric].astype(float)
 
         for i, idx in enumerate(tail_index, start=1):
             fraction = i / duration_days  # linear ramp - full severity by the final day
@@ -390,6 +481,9 @@ def inject_scenario(
         "scenario_label": SCENARIO_LABELS_BY_KIND[kind][scenario],
         "severity": severity,
         "duration_days": duration_days,
+        "window_start": str(window_rows["date"].min().date()),
+        "window_end": str(window_rows["date"].max().date()),
+        "visible_in_scoring_window": visible_in_scoring_window,
         "metrics_perturbed": applied_metrics,
         "health_score": float(health_row["health_score"]),
         "health_classification": health_row["classification"],
@@ -446,7 +540,7 @@ DRIFT_SIGMA_RANGE = (-1.5, 1.5)  # small and bidirectional - well short of scena
 # Roughly 2.5-3% of each asset type per cycle - large enough that a dashboard
 # poll (see backend/main.py's DATA_DRIFT_INTERVAL_SECONDS) visibly moves
 # aggregate tiles most cycles, still far short of a full rescore/simulation.
-DRIFT_ASSET_COUNTS = {"dock": 10, "battery": 80, "station": 2, "charger": 10}
+DRIFT_ASSET_COUNTS = {"dock": 10, "battery": 80, "station": 2, "charger": 10, "vehicle": 6}
 
 # Metric choices are deliberately restricted to ones ai/demo/scenarios.py's
 # METRIC_STD_FLOOR/METRIC_CLAMP already cover, so this feature doesn't need
@@ -487,6 +581,15 @@ DRIFT_TARGETS: dict[str, dict] = {
         "run_risk": run_charger_predictive_risk,
         "run_recommendations": run_charger_recommendations,
         "metrics": ["charger_temperature_mean", "efficiency_mean", "output_current_std"],
+    },
+    "vehicle": {
+        "daily_features_table": "vehicle_daily_features",
+        "baselines_table": "vehicle_baselines",
+        "compute_and_write_features": compute_and_write_vehicle_features,
+        "run_scoring": run_vehicle_health_and_anomaly_scoring,
+        "run_risk": run_vehicle_predictive_risk,
+        "run_recommendations": run_vehicle_recommendations,
+        "metrics": ["battery_temperature_mean", "motor_temperature_mean", "energy_per_km"],
     },
 }
 
@@ -536,6 +639,7 @@ CAMPAIGN_METRICS: dict[str, list[tuple[str, str]]] = {
     "battery": _flatten_health_checks(BATTERY_HEALTH_CHECKS),
     "station": _flatten_health_checks(STATION_HEALTH_CHECKS),
     "charger": _flatten_health_checks(CHARGER_HEALTH_CHECKS),
+    "vehicle": _flatten_health_checks(VEHICLE_HEALTH_CHECKS),
 }
 
 # Metrics CAMPAIGN_METRICS touches that ai/demo/scenarios.py's
@@ -581,7 +685,7 @@ CAMPAIGN_CYCLES = 10  # matches "10 times" - one release step per background tic
 # each type's total population (see reset_demo()'s asset_count/battery_
 # count/station_count) so "predicted failures climbing" reads as a real
 # subset getting worse, not the whole fleet melting down at once.
-CAMPAIGN_POOL_COUNTS = {"dock": 6, "battery": 20, "station": 2, "charger": 6}
+CAMPAIGN_POOL_COUNTS = {"dock": 6, "battery": 20, "station": 2, "charger": 6, "vehicle": 5}
 # Reuses inject_scenario()'s own CRITICAL tier (already proven to reliably
 # cross the CRITICAL line for a real asset's baseline - see SEVERITY_SIGMA's
 # docstring in ai/demo/scenarios.py) rather than picking a new, untested

@@ -222,6 +222,93 @@ BATTERY_SCENARIO_LABELS = {
 #
 # The injection ramps linearly and compute_latest_window() averages over the
 # whole scoring window, so only the final day hits full severity - the
+
+# ---------------------------------------------------------------------------
+# 2W EV scenarios - Phase 1 addendum §7-§10's four named failure patterns,
+# EV-01..EV-04. Each list is that section's OWN "Pattern" bullet list mapped
+# onto the daily-feature metric that carries it (ai/features/
+# vehicle_engineering.py), with the unambiguous signal first - the one
+# ai/engines/vehicle_risk.py's UNAMBIGUOUS_SIGNAL_CATEGORY maps back to this
+# scenario, so an injected scenario is attributed to the scenario it came
+# from rather than to whichever dimension happened to move most.
+# ---------------------------------------------------------------------------
+VEHICLE_SCENARIO_METRICS: dict[str, list[tuple[str, str]]] = {
+    # §7: Battery temperature up, temperature variance up, charging duration up
+    "battery_thermal": [
+        ("battery_temperature_mean", "high_bad"),  # unambiguous EV-01 signal
+        ("battery_temperature_std", "high_bad"),
+        ("battery_temperature_max", "high_bad"),
+        ("charging_duration_mean", "high_bad"),
+    ],
+    # §8: Energy consumption up, range estimate down, SOC drop rate up,
+    # charging frequency up. "SOC drop rate up" shows in the daily features as
+    # a LOWER mean state of charge - the pack spends more of the day depleted.
+    "battery_performance": [
+        ("range_full_estimate", "low_bad"),  # unambiguous EV-02 signal
+        ("energy_per_km", "high_bad"),
+        ("charge_session_count", "high_bad"),
+        ("battery_soc_mean", "low_bad"),
+    ],
+    # §9: Motor temperature up, motor current up, power consumption up,
+    # performance down
+    "motor_thermal": [
+        ("motor_temperature_mean", "high_bad"),  # unambiguous EV-03 signal
+        ("motor_current_mean", "high_bad"),
+        ("motor_temperature_max", "high_bad"),
+        ("energy_per_km", "high_bad"),
+        ("vehicle_speed_mean", "low_bad"),
+    ],
+    # §10: Connectivity interruptions up, last-seen gaps up, communication
+    # errors up, GPS data gaps up
+    "connectivity": [
+        ("connectivity_uptime", "low_bad"),  # unambiguous EV-04 signal
+        ("offline_rate", "high_bad"),
+        ("comm_error_count", "high_bad"),
+        ("max_gap_minutes", "high_bad"),
+        # §10's "last-seen gaps up" - the vehicle reports less often. This is
+        # what the baked-in EV-04 cohort's strongest signal is (a declining
+        # reading_count trend), and injecting it is what lets a connectivity
+        # injection register: the connectivity health dimension is only weight
+        # 0.10 (§11), so health barely moves and the risk has to come from the
+        # anomaly side - the reading_count trend signal is the one that carries
+        # it. Ramping the reading_count mean down drives that slope negative.
+        ("reading_count", "low_bad"),
+    ],
+}
+
+# 2W EV CRITICAL variant = the scenario's OWN metrics, NOT the all-dimensions
+# broad set the dock and battery engines use. This is a deliberate, measured
+# departure.
+#
+# The dock/battery CRITICAL sets add each affected dimension's sibling metric
+# so the weighted health average can cross the CRITICAL(<50) line. That works
+# there because their category->dimension attribution survives the extra
+# metrics. For vehicles it does NOT: the connectivity category maps to a
+# single dimension at weight 1.0 and carries three unambiguous anomaly signals
+# (uptime, offline, comm errors), so once a broad set floods every dimension,
+# connectivity's category score outweighs the scenario's own every time -
+# measured, a battery-thermal injection with the broad set attributed to
+# EV-04. Since §7-§10 and §14 require the injected scenario to be attributed
+# to the scenario it came from, correct attribution wins over a bigger number.
+#
+# The honest consequence, which follows directly from §11's own weights: a
+# pure single-subsystem vehicle failure caps health at 100 - dimension_weight
+# x 100 (e.g. ~70 for a battery-only fault at weight 0.30), so a focused
+# injection reaches MODERATE-HIGH risk rather than CRITICAL. A genuinely
+# CRITICAL vehicle - multiple systems failing at once - is represented by the
+# baked-in severity-tiered cohorts in scripts/generate_vehicle_dataset.py, and
+# by injecting more than one scenario into the same vehicle.
+VEHICLE_CRITICAL_SCENARIO_METRICS: dict[str, list[tuple[str, str]]] = dict(VEHICLE_SCENARIO_METRICS)
+
+
+VEHICLE_SCENARIO_LABELS = {
+    "battery_thermal": "EV-01 Battery thermal risk",
+    "battery_performance": "EV-02 Battery performance degradation",
+    "motor_thermal": "EV-03 Motor / powertrain thermal risk",
+    "connectivity": "EV-04 Telematics / connectivity risk",
+}
+
+
 # window-average lands at roughly half these values, not the sigma itself.
 # Calibrated empirically (see scripts/demo_apply_pack.py) so each tier's
 # window-averaged effect reliably lands in its intended risk band even after
@@ -263,6 +350,28 @@ METRIC_STD_FLOOR = {
     "soh_mean": 0.5,
     "bms_fault_count": 0.3,
     "charger_fault_count": 0.5,
+    # 2W EV metrics (VEHICLE_SCENARIO_METRICS above). Sized from this
+    # dataset's own observed baseline dispersion (data/processed/
+    # vehicle_baselines.parquet) - e.g. energy_per_km's fleet baseline std is
+    # ~3.2 Wh/km, so a 1.0 floor only bites for a vehicle whose own history is
+    # unusually flat.
+    "battery_temperature_std": 0.2,
+    "battery_temperature_max": 0.5,
+    "battery_soc_mean": 1.0,
+    "charge_session_count": 0.3,
+    "energy_per_km": 1.0,
+    "range_full_estimate": 0.5,
+    "motor_temperature_mean": 0.5,
+    "motor_temperature_max": 0.5,
+    "motor_current_mean": 0.3,
+    "vehicle_speed_mean": 0.5,
+    "utilisation_index": 0.05,
+    "connectivity_uptime": 0.01,
+    "comm_error_count": 0.2,
+    "max_gap_minutes": 5.0,
+    "reading_count": 0.5,
+    "error_count": 0.2,
+    "deep_discharge_count": 0.2,
 }
 
 # Clamp ranges so an injected value never leaves its metric's physically
@@ -282,6 +391,27 @@ METRIC_CLAMP = {
     "soh_mean": (0.0, 100.0),
     "bms_fault_count": (0.0, None),
     "charger_fault_count": (0.0, None),
+    # 2W EV metrics. Rates and shares are bounded 0-1, SOC 0-100, everything
+    # else is non-negative - an injected value must never leave the range the
+    # metric can physically take, or the scoring engines are being asked to
+    # reason about a vehicle that could not exist.
+    "battery_temperature_std": (0.0, None),
+    "battery_temperature_max": (0.0, None),
+    "battery_soc_mean": (0.0, 100.0),
+    "charge_session_count": (0.0, None),
+    "energy_per_km": (0.0, None),
+    "range_full_estimate": (0.0, None),
+    "motor_temperature_mean": (0.0, None),
+    "motor_temperature_max": (0.0, None),
+    "motor_current_mean": (0.0, None),
+    "vehicle_speed_mean": (0.0, None),
+    "utilisation_index": (0.0, None),
+    "connectivity_uptime": (0.0, 1.0),
+    "comm_error_count": (0.0, None),
+    "max_gap_minutes": (0.0, None),
+    "reading_count": (0.0, None),
+    "error_count": (0.0, None),
+    "deep_discharge_count": (0.0, None),
 }
 
 # Requirements §14 example: "Duration: 5 days". Kept <= the 7-day exclusion
@@ -301,12 +431,15 @@ MIN_DURATION_DAYS = 1
 SCENARIO_METRICS_BY_KIND: dict[str, dict[str, list[tuple[str, str]]]] = {
     "dock": SCENARIO_METRICS,
     "battery": BATTERY_SCENARIO_METRICS,
+    "vehicle": VEHICLE_SCENARIO_METRICS,
 }
 CRITICAL_SCENARIO_METRICS_BY_KIND: dict[str, dict[str, list[tuple[str, str]]]] = {
     "dock": CRITICAL_SCENARIO_METRICS,
     "battery": BATTERY_CRITICAL_SCENARIO_METRICS,
+    "vehicle": VEHICLE_CRITICAL_SCENARIO_METRICS,
 }
 SCENARIO_LABELS_BY_KIND: dict[str, dict[str, str]] = {
     "dock": SCENARIO_LABELS,
     "battery": BATTERY_SCENARIO_LABELS,
+    "vehicle": VEHICLE_SCENARIO_LABELS,
 }

@@ -251,11 +251,18 @@ class DemoResetResponse(BaseModel):
 
 
 class DemoInjectRequest(BaseModel):
-    asset_id: str  # a dock asset_id (e.g. "QIS-001-05"), or with kind="battery" a battery_id (e.g. "BAT00994")
-    scenario: str  # cooling | charging | connectivity | station_performance
+    """§22's scenario-engine inputs: Asset Type, Asset ID, Scenario, Severity,
+    Start Date, Duration."""
+
+    asset_id: str  # dock asset_id "QIS-001-05" | battery_id "BAT00994" | vehicle "EV-2W-1028"
+    scenario: str  # dock: cooling|charging|connectivity|station_performance
+    #              # vehicle: battery_thermal|battery_performance|motor_thermal|connectivity
     severity: str = "HIGH"  # LOW | MEDIUM | HIGH | CRITICAL
     duration_days: int = 5  # 1-7, clamped server-side
-    kind: str = "dock"  # dock (default) | battery - see ai/demo/orchestration.py's inject_scenario()
+    kind: str = "dock"  # dock (default) | battery | vehicle - see inject_scenario()
+    # ISO date. Omit to use the asset's most recent `duration_days`, which is
+    # what a live demo wants; set it to stage a scenario that began earlier.
+    start_date: str | None = None
 
 
 class DemoInjectResponse(BaseModel):
@@ -265,6 +272,11 @@ class DemoInjectResponse(BaseModel):
     scenario_label: str
     severity: str
     duration_days: int
+    window_start: str
+    window_end: str
+    # False when the placed window falls entirely outside the 7-day scoring
+    # window, so the injection is recorded but moves no current score.
+    visible_in_scoring_window: bool
     metrics_perturbed: list[str]
     health_score: float
     health_classification: str

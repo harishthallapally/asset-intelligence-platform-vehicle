@@ -16,6 +16,7 @@ from ai.asset_model import (
     order_asset_columns,
 )
 from ai.ingestion.loader import TableLoadResult, load_all_tables
+from ai.ingestion.schemas import OPTIONAL_CSV_FILES
 from ai.reference import coordinates_for_station, location_for_station
 
 
@@ -198,6 +199,49 @@ def write_manifest(
     return manifest_path
 
 
+# Every processed table an optional asset type writes across the whole
+# pipeline (ingestion + features + all four scoring stages), keyed by the
+# optional raw table whose absence means "this dataset has none of them".
+# Used to clear a PREVIOUS dataset's outputs when the new one lacks that asset
+# type - see run_ingestion(). Only vehicles are optional today; a dataset
+# without vehicle CSVs must not keep serving the last dataset's vehicle scores.
+OPTIONAL_DERIVED_TABLES: dict[str, list[str]] = {
+    "vehicle_master": [
+        "vehicle_master",
+        "vehicle_telemetry",
+        "vehicle_daily_features",
+        "vehicle_baselines",
+        "vehicle_scoring_features",
+        "vehicle_health_scores",
+        "vehicle_anomaly_scores",
+        "vehicle_predictive_risk",
+        "vehicle_recommendations",
+    ],
+}
+
+
+def _clear_absent_optional_tables(tables: dict, processed_data_dir: Path) -> list[str]:
+    """Delete processed parquet left behind by a prior dataset for any
+    optional asset type the CURRENT dataset does not contain.
+
+    Without this, resetting from a vehicle dataset to a QIS-only one would
+    leave the vehicle_* parquets on disk: run_ingestion never rewrites them
+    (no CSVs to write from), and every downstream feature/scoring stage
+    no-ops on the missing raw table, so the OLD scores would keep being
+    served as if they belonged to the new dataset. Every non-optional asset
+    type is safe because run_ingestion overwrites its tables every time."""
+    removed: list[str] = []
+    for optional_raw, derived in OPTIONAL_DERIVED_TABLES.items():
+        if optional_raw in tables:
+            continue
+        for name in derived:
+            path = processed_data_dir / f"{name}.parquet"
+            if path.exists():
+                path.unlink()
+                removed.append(name)
+    return removed
+
+
 def run_ingestion(raw_data_dir: Path, processed_data_dir: Path) -> dict:
     tables, load_results = load_all_tables(raw_data_dir)
 
@@ -213,10 +257,12 @@ def run_ingestion(raw_data_dir: Path, processed_data_dir: Path) -> dict:
     tables["asset_master"] = asset_master
 
     written = write_parquet_tables(tables, processed_data_dir)
+    cleared = _clear_absent_optional_tables(tables, processed_data_dir)
     manifest_path = write_manifest(processed_data_dir, load_results, len(asset_master))
 
     return {
         "tables_written": written,
+        "cleared_optional_tables": cleared,
         "manifest_path": str(manifest_path),
         "asset_count": len(asset_master),
         "load_results": load_results,

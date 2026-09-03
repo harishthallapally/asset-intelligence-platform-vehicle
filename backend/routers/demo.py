@@ -39,7 +39,7 @@ DEFAULT_SCENARIO_PACK = settings.project_root / "data" / "demo" / "scenario_pack
 
 
 @router.get("/scenarios", response_model=list[DemoScenario])
-def get_scenarios(kind: str = Query("dock", description="dock (default) | battery - labels differ per kind")):
+def get_scenarios(kind: str = Query("dock", description="dock (default) | battery | vehicle - labels differ per kind")):
     return list_scenarios(kind=kind)
 
 
@@ -74,8 +74,11 @@ def inject(payload: DemoInjectRequest):
     recommendations against it. Call /demo/reset afterward to undo.
 
     `kind="dock"` (default) expects `asset_id` to be a dock id (e.g.
-    "QIS-001-05"); `kind="battery"` expects a battery_id (e.g. "BAT00994")
-    instead - see ai/demo/orchestration.py's inject_scenario()."""
+    "QIS-001-05"); `kind="battery"` expects a battery_id (e.g. "BAT00994");
+    `kind="vehicle"` expects a 2W EV id (e.g. "EV-2W-1028") and takes §7-§10's
+    scenarios (battery_thermal | battery_performance | motor_thermal |
+    connectivity). Optional `start_date` places the window explicitly (§22) -
+    see ai/demo/orchestration.py's inject_scenario()."""
     try:
         return inject_scenario(
             asset_id=payload.asset_id,
@@ -84,6 +87,7 @@ def inject(payload: DemoInjectRequest):
             severity=payload.severity,
             duration_days=payload.duration_days,
             kind=payload.kind,
+            start_date=payload.start_date,
         )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
