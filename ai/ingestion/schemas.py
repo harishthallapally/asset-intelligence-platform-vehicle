@@ -98,6 +98,9 @@ TABLE_SCHEMAS: dict[str, list[str]] = {
         "home_station_id",
         "installation_date",
         "commissioning_date",
+        "battery_warranty_start",
+        "battery_warranty_months",
+        "battery_warranty_distance_km",
         "status",
     ],
     # §5's "minimum telemetry" list, verbatim, except that §5's `asset_id`

@@ -759,6 +759,26 @@ class VehicleSummary(BaseModel):
     confidence_band: str | None = None
     prediction_window: str | None = None
     scored_at: str | None = None
+    battery_warranty_status: str | None = None  # IN_WARRANTY | EXPIRING_SOON | EXPIRED
+
+
+class BatteryWarranty(BaseModel):
+    """Battery warranty for a 2W EV - the standard "N months OR X km,
+    whichever comes first". `limiting_factor` names which limit binds
+    (time / distance); `as_of` is the fleet's latest data date the status was
+    judged against, not wall-clock now. Registry + odometer arithmetic, not a
+    SoH/RUL degradation model (§25)."""
+
+    start: str | None = None
+    end: str | None = None
+    months: float | None = None
+    distance_km: float | None = None
+    odometer_km: float | None = None
+    distance_remaining_km: float | None = None
+    days_remaining: int | None = None
+    status: str | None = None
+    limiting_factor: str | None = None
+    as_of: str | None = None
 
 
 class VehicleDimensionScores(BaseModel):
@@ -809,6 +829,7 @@ class VehicleDetail(VehicleSummary):
     recommended_action: str | None = None
     suggested_checks: list[str] = []
     risk_note: str | None = None
+    battery_warranty: BatteryWarranty | None = None
     latest_telemetry: VehicleTelemetrySnapshot | None = None
     telemetry_profile: list[str] = []
 
@@ -844,6 +865,7 @@ class VehicleFleetSummary(BaseModel):
     predicted_failure_count: int
     average_health_score: float | None = None
     as_of: str | None = None
+    battery_warranty: dict[str, int] = {}
 
 
 class VehicleClassProfile(BaseModel):

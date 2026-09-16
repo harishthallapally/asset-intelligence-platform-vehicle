@@ -2257,6 +2257,7 @@ VEHICLE_SUMMARY_COLUMNS = [
     "confidence_band",
     "prediction_window",
     "scored_at",
+    "battery_warranty_status",
 ]
 
 # A vehicle silent for longer than this counts as offline for the fleet
@@ -2296,6 +2297,133 @@ def resolve_vehicle_id(asset_id: str) -> str | None:
     return upper if upper in known else None
 
 
+# Battery warranty (registry facts live on asset_master; status is derived
+# here, fresh, because it depends on the fleet's latest odometer and the
+# passage of time). A 2W EV battery warranty is the standard "N months OR X km,
+# whichever comes first", so BOTH limits are checked and the binding one is
+# reported. This is registry + odometer arithmetic, NOT the SoH/RUL model the
+# addendum's §25 defers - no cell-degradation curve is involved.
+WARRANTY_EXPIRING_SOON_DAYS = 90
+WARRANTY_EXPIRING_SOON_KM = 2000
+# Approximate days per month, only for turning a warranty term in months into
+# an end date - a warranty term is a round number of months, not days.
+_DAYS_PER_MONTH = 30.44
+
+
+def _latest_vehicle_odometer() -> pd.Series:
+    """asset_id -> most recent odometer reading (km). Empty when the dataset
+    carries no vehicle telemetry."""
+    telemetry = _safe_load("vehicle_telemetry")
+    if telemetry.empty or "vehicle_odometer" not in telemetry.columns:
+        return pd.Series(dtype=float)
+    df = telemetry[["asset_id", "timestamp", "vehicle_odometer"]].dropna(subset=["timestamp"])
+    if df.empty:
+        return pd.Series(dtype=float)
+    return df.loc[df.groupby("asset_id")["timestamp"].idxmax()].set_index("asset_id")["vehicle_odometer"]
+
+
+def _warranty_as_of() -> pd.Timestamp | None:
+    """The date warranty status is judged against: the fleet's most recent
+    telemetry timestamp, NOT wall-clock now. The platform reasons about the
+    fleet as of the last data it has, and anchoring to the data keeps the
+    result reproducible for a demo rather than drifting with the calendar."""
+    telemetry = _safe_load("vehicle_telemetry")
+    if not telemetry.empty and "timestamp" in telemetry.columns and telemetry["timestamp"].notna().any():
+        return pd.to_datetime(telemetry["timestamp"]).max()
+    registry = _vehicle_registry()
+    if not registry.empty and "last_seen" in registry.columns:
+        ls = pd.to_datetime(registry["last_seen"], errors="coerce")
+        if ls.notna().any():
+            return ls.max()
+    return None
+
+
+def _build_vehicle_warranty() -> pd.DataFrame:
+    """One row per vehicle with its battery warranty status. Indexed by
+    asset_id. Columns: start/end/months/distance_km (terms), odometer_km and
+    distance_remaining_km, days_remaining, status, limiting_factor, as_of."""
+    registry = _vehicle_registry()
+    empty = pd.DataFrame(
+        columns=[
+            "asset_id", "battery_warranty_start", "battery_warranty_end", "battery_warranty_months",
+            "battery_warranty_distance_km", "odometer_km", "distance_remaining_km", "days_remaining",
+            "battery_warranty_status", "limiting_factor", "as_of",
+        ]
+    ).set_index("asset_id")
+    if registry.empty or "battery_warranty_start" not in registry.columns:
+        return empty
+
+    as_of = _warranty_as_of()
+    if as_of is None:
+        return empty
+
+    df = registry[["asset_id"]].copy()
+    start = pd.to_datetime(registry["battery_warranty_start"], errors="coerce")
+    months = pd.to_numeric(registry["battery_warranty_months"], errors="coerce")
+    distance_km = pd.to_numeric(registry["battery_warranty_distance_km"], errors="coerce")
+    df["battery_warranty_start"] = start.dt.date.astype(str)
+    df["battery_warranty_months"] = months
+    df["battery_warranty_distance_km"] = distance_km
+
+    end = start + pd.to_timedelta(months * _DAYS_PER_MONTH, unit="D")
+    df["battery_warranty_end"] = end.dt.date.astype(str)
+    df["days_remaining"] = (end - as_of).dt.days
+
+    odo = df["asset_id"].map(_latest_vehicle_odometer())
+    df["odometer_km"] = odo.round(0)
+    df["distance_remaining_km"] = (distance_km - odo).round(0)
+
+    # Fraction of each limit consumed. The higher fraction is the binding
+    # constraint - the limit this vehicle will hit (or has hit) first.
+    time_used = ((as_of - start).dt.days / (months * _DAYS_PER_MONTH))
+    dist_used = odo / distance_km
+    df["limiting_factor"] = (dist_used.fillna(-1) >= time_used.fillna(-1)).map(
+        {True: "distance", False: "time"}
+    )
+    # A vehicle with no odometer can only be judged on time.
+    df.loc[odo.isna(), "limiting_factor"] = "time"
+
+    time_expired = df["days_remaining"] <= 0
+    dist_expired = df["distance_remaining_km"].notna() & (df["distance_remaining_km"] <= 0)
+    time_soon = df["days_remaining"] <= WARRANTY_EXPIRING_SOON_DAYS
+    dist_soon = df["distance_remaining_km"].notna() & (df["distance_remaining_km"] <= WARRANTY_EXPIRING_SOON_KM)
+
+    status = pd.Series("IN_WARRANTY", index=df.index)
+    status[time_soon | dist_soon] = "EXPIRING_SOON"
+    status[time_expired | dist_expired] = "EXPIRED"  # whichever-first: expiry wins over "soon"
+    df["battery_warranty_status"] = status
+    df["as_of"] = str(as_of.date())
+
+    return df.set_index("asset_id")
+
+
+def _vehicle_warranty_frame() -> pd.DataFrame:
+    return _memoize_derived("vehicle_warranty", ["asset_master", "vehicle_telemetry"], _build_vehicle_warranty)
+
+
+def get_vehicle_battery_warranty(asset_id: str) -> dict | None:
+    """The full battery-warranty block for one vehicle (§18 Asset 360)."""
+    resolved = resolve_vehicle_id(asset_id)
+    if resolved is None:
+        return None
+    frame = _vehicle_warranty_frame()
+    if resolved not in frame.index:
+        return None
+    row = frame.loc[resolved]
+    return {
+        "start": _sanitize(row["battery_warranty_start"]),
+        "end": _sanitize(row["battery_warranty_end"]),
+        "months": _sanitize(row["battery_warranty_months"]),
+        "distance_km": _sanitize(row["battery_warranty_distance_km"]),
+        "odometer_km": _sanitize(row["odometer_km"]),
+        "distance_remaining_km": _sanitize(row["distance_remaining_km"]),
+        "days_remaining": _sanitize(row["days_remaining"]),
+        "status": _sanitize(row["battery_warranty_status"]),
+        "limiting_factor": _sanitize(row["limiting_factor"]),
+        "as_of": _sanitize(row["as_of"]),
+    }
+
+
 def get_vehicle_overview() -> pd.DataFrame:
     registry = _vehicle_registry()
     if registry.empty:
@@ -2330,6 +2458,12 @@ def get_vehicle_overview() -> pd.DataFrame:
         ]
         df = df.merge(risk[[c for c in risk_cols if c in risk.columns]], on="asset_id", how="left")
 
+    warranty = _vehicle_warranty_frame()
+    if not warranty.empty:
+        df = df.merge(
+            warranty[["battery_warranty_status"]], left_on="asset_id", right_index=True, how="left"
+        )
+
     return df
 
 
@@ -2341,9 +2475,11 @@ def list_vehicles(
     priority: str | None = None,
     issue_code: str | None = None,
     status: str | None = None,
+    warranty_status: str | None = None,
 ) -> list[dict]:
     """§15's filter set at vehicle granularity - Location, Health, Risk,
-    Priority, Issue Type and Status, plus the vehicle class itself."""
+    Priority, Issue Type and Status, plus the vehicle class and battery
+    warranty status."""
     df = get_vehicle_overview()
     if df.empty:
         return []
@@ -2355,6 +2491,7 @@ def list_vehicles(
         ("priority", priority, True),
         ("likely_issue_code", issue_code, False),
         ("status", status, True),
+        ("battery_warranty_status", warranty_status, True),
     ]
     for column, value, uppercase in filters:
         if value and column in df.columns:
@@ -2435,11 +2572,12 @@ def get_vehicle_detail(asset_id: str) -> dict | None:
         detail["recommended_action"] = None
         detail["suggested_checks"] = []
 
+    detail["battery_warranty"] = get_vehicle_battery_warranty(resolved)
     detail["latest_telemetry"] = _latest_vehicle_reading(resolved)
     detail["telemetry_profile"] = [
         "vehicle_status", "battery_soc", "battery_temperature", "motor_temperature",
         "energy_consumption", "range_estimate", "vehicle_speed", "vehicle_odometer",
-        "connectivity_status", "gps", "error_code", "health", "risk",
+        "connectivity_status", "gps", "error_code", "battery_warranty", "health", "risk",
     ]
     return detail
 
@@ -2530,6 +2668,17 @@ def get_offline_vehicle_count(stale_days: int = VEHICLE_STALE_DAYS) -> int:
     return int((last_seen.isna() | (last_seen < cutoff)).sum())
 
 
+def _vehicle_warranty_counts(overview: pd.DataFrame) -> dict:
+    """Fleet battery-warranty rollup for §16's Command Center - how many
+    vehicles are in warranty, approaching expiry, or already out."""
+    col = overview.get("battery_warranty_status", pd.Series(dtype=object))
+    return {
+        "in_warranty": int((col == "IN_WARRANTY").sum()),
+        "expiring_soon": int((col == "EXPIRING_SOON").sum()),
+        "expired": int((col == "EXPIRED").sum()),
+    }
+
+
 def get_vehicle_fleet_summary() -> dict:
     overview = get_vehicle_overview()
     total = len(overview)
@@ -2538,6 +2687,7 @@ def get_vehicle_fleet_summary() -> dict:
             "total": 0, "healthy": 0, "watch": 0, "at_risk": 0, "critical": 0, "offline": 0,
             "high_risk_count": 0, "predicted_failure_count": 0, "average_health_score": None,
             "as_of": None,
+            "battery_warranty": {"in_warranty": 0, "expiring_soon": 0, "expired": 0},
         }
 
     classification = overview.get("health_classification", pd.Series(dtype=object))
@@ -2555,6 +2705,7 @@ def get_vehicle_fleet_summary() -> dict:
             round(float(overview["health_score"].mean()), 1)
         ) if "health_score" in overview.columns and overview["health_score"].notna().any() else None,
         "as_of": _sanitize(overview["scored_at"].max()) if "scored_at" in overview.columns else None,
+        "battery_warranty": _vehicle_warranty_counts(overview),
     }
 
 

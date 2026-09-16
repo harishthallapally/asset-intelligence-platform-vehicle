@@ -74,6 +74,11 @@ QIS_EXTENSION_COLUMNS: list[str] = [
 VEHICLE_EXTENSION_COLUMNS: list[str] = [
     "registration_number",
     "home_station_id",
+    # Battery warranty (registry facts; derived status is computed at read
+    # time in backend/repository.py - see get_vehicle_battery_warranty()).
+    "battery_warranty_start",
+    "battery_warranty_months",
+    "battery_warranty_distance_km",
 ]
 
 # Fixed order for the concatenated registry. Declared once, here, rather than

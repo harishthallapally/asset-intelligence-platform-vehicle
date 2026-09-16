@@ -66,6 +66,20 @@ SEED = 42
 MANUFACTURERS = ["OEM-A", "OEM-B", "OEM-C"]
 MODELS = ["EV Model A", "EV Model B", "EV Model C"]
 
+# Battery warranty terms - Phase 1 addendum did not specify these, but battery
+# warranty is the single most consequential registry fact for an EV operator,
+# so it is added here. Each term is (months, distance_km), the standard EV
+# "N years OR X km, whichever comes first" structure. Cycled across the fleet,
+# and combined with the spread of commissioning dates below it produces a mix
+# of IN_WARRANTY / EXPIRING_SOON / EXPIRED vehicles for the dashboard to show.
+# The shortest term deliberately expires for older / high-mileage vehicles.
+WARRANTY_TERMS = [
+    (60, 50000),  # premium: 5 years / 50,000 km
+    (36, 30000),  # standard: 3 years / 30,000 km
+    (36, 30000),
+    (24, 20000),  # basic: 2 years / 20,000 km - the one that actually lapses
+]
+
 # RTO state codes for the states ai/reference.py's INDIAN_CITIES covers, so a
 # registration number looks like a real Indian plate for the city the vehicle
 # is actually based in.
@@ -151,6 +165,11 @@ def build_vehicle_registry(
                 # the two dates are distinct in §4 and should not be identical.
                 "installation_date": (commissioned - pd.Timedelta(days=int(rng.integers(2, 21)))).date(),
                 "commissioning_date": commissioned.date(),
+                # Battery warranty runs from commissioning. months/distance are
+                # the two limits; whichever is reached first ends the warranty.
+                "battery_warranty_start": commissioned.date(),
+                "battery_warranty_months": WARRANTY_TERMS[i % len(WARRANTY_TERMS)][0],
+                "battery_warranty_distance_km": WARRANTY_TERMS[i % len(WARRANTY_TERMS)][1],
                 "status": "ACTIVE",
                 "_profile": profiles[i],
                 "_severity": 0.0 if profiles[i] == "normal" else SEVERITY_TIERS[severity_cursor % len(SEVERITY_TIERS)],

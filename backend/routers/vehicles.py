@@ -37,9 +37,10 @@ def list_vehicles(
     priority: str | None = Query(None, description="P1 | P2 | P3 | P4"),
     issue_code: str | None = Query(None, description="likely_issue_code, e.g. battery_thermal"),
     status: str | None = Query(None, description="Registry lifecycle status, e.g. ACTIVE"),
+    warranty_status: str | None = Query(None, description="Battery warranty: IN_WARRANTY | EXPIRING_SOON | EXPIRED"),
 ):
     """§15's filter set - Location, Health, Risk, Priority, Issue Type and
-    Status - at vehicle granularity."""
+    Status - at vehicle granularity, plus battery warranty status."""
     return repository.list_vehicles(
         classification=classification,
         risk_category=risk_category,
@@ -48,6 +49,7 @@ def list_vehicles(
         priority=priority,
         issue_code=issue_code,
         status=status,
+        warranty_status=warranty_status,
     )
 
 
