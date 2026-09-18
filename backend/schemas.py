@@ -29,6 +29,10 @@ class AssetSummary(BaseModel):
     longitude: float | None = None
     installation_date: str | None = None
     commissioning_date: str | None = None
+    manufacture_date: str | None = None
+    warranty_months: float | None = None
+    warranty_status: str | None = None  # IN_WARRANTY | EXPIRING_SOON | EXPIRED
+    firmware_version: str | None = None
     status: str | None = None
     operational_status: str | None = None
     last_seen: str | None = None
@@ -53,6 +57,18 @@ class DimensionScores(BaseModel):
     operational: float | None = None
 
 
+class AssetWarranty(BaseModel):
+    """General equipment warranty (time-based) for any asset type. A 2W EV
+    additionally carries a battery_warranty (distance + time)."""
+
+    start: str | None = None
+    end: str | None = None
+    months: float | None = None
+    days_remaining: int | None = None
+    status: str | None = None
+    as_of: str | None = None
+
+
 class AssetDetail(AssetSummary):
     """Asset 360 screen: summary + health breakdown + risk/recommendation detail."""
 
@@ -62,6 +78,7 @@ class AssetDetail(AssetSummary):
     business_impact: str | None = None
     suggested_checks: list[str] = []
     risk_note: str | None = None
+    warranty: AssetWarranty | None = None
 
 
 class BatterySummary(BaseModel):
@@ -742,6 +759,10 @@ class VehicleSummary(BaseModel):
     latitude: float | None = None
     longitude: float | None = None
     home_station_id: str | None = None
+    firmware_version: str | None = None
+    manufacture_date: str | None = None
+    warranty_months: float | None = None
+    warranty_status: str | None = None
     status: str | None = None
     operational_status: str | None = None
     last_seen: str | None = None
@@ -829,6 +850,7 @@ class VehicleDetail(VehicleSummary):
     recommended_action: str | None = None
     suggested_checks: list[str] = []
     risk_note: str | None = None
+    warranty: AssetWarranty | None = None
     battery_warranty: BatteryWarranty | None = None
     latest_telemetry: VehicleTelemetrySnapshot | None = None
     telemetry_profile: list[str] = []
@@ -902,3 +924,35 @@ class AssetTypeCounts(BaseModel):
 
     total: int
     by_asset_type: dict[str, int]
+
+
+class FirmwareVersionStat(BaseModel):
+    firmware_version: str
+    asset_count: int
+    at_risk_count: int
+    at_risk_rate: float
+    avg_risk_score: float
+    flagged: bool
+
+
+class FirmwareVersionBreakdown(BaseModel):
+    asset_type: str
+    total_assets: int
+    baseline_at_risk_rate: float
+    distinct_versions: int
+    flagged_versions: list[str]
+    versions: list[FirmwareVersionStat]
+
+
+class FirmwareFlag(BaseModel):
+    asset_type: str
+    firmware_version: str
+
+
+class FirmwareVersionRisk(BaseModel):
+    """The 'is this a bad firmware rollout?' rollup - at-risk rate per software
+    version, with any over-represented version flagged."""
+
+    as_of: str | None = None
+    flagged: list[FirmwareFlag]
+    by_asset_type: list[FirmwareVersionBreakdown]

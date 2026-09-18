@@ -53,11 +53,25 @@ COMMON_ASSET_COLUMNS: list[str] = [
     "asset_sub_type",
     "manufacturer",
     "model",
+    # Firmware / software release the asset is currently running. Every asset
+    # type carries one - a charger runs charger firmware, a battery its BMS
+    # firmware, a vehicle its controller/app software. Surfaced at registry
+    # level (not just buried in telemetry) so the version-risk rollup can
+    # correlate a failure pattern with a software release.
+    "firmware_version",
     "location",
     "latitude",
     "longitude",
+    # manufacture_date is the build date, distinct from installation_date
+    # (fitted) and commissioning_date (put into service) - all three are §4
+    # lifecycle dates. warranty_months is the equipment warranty term; the
+    # derived status is computed at read time in backend/repository.py. A 2W
+    # EV also carries a separate battery_warranty (distance + time) - this
+    # general warranty is the whole-asset one, time-based.
+    "manufacture_date",
     "installation_date",
     "commissioning_date",
+    "warranty_months",
     "status",
     "operational_status",
     "last_seen",

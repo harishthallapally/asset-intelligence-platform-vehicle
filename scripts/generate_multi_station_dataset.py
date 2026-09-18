@@ -105,8 +105,29 @@ DATE_START = pd.Timestamp("2026-05-28 00:00:00")
 # ramp_fraction().
 DEGRADE_WINDOW_DAYS = 10
 
-FIRMWARE_VERSION = "1.4.2"
+FIRMWARE_VERSION = "1.4.2"          # stable charger firmware, most of the fleet
+FIRMWARE_BAD = "1.5.0"              # newer OTA rollout with a thermal/efficiency regression
 BATTERY_FIRMWARE_VERSION = "2.1.0"
+# Fraction of chargers (cross-station, ~12%) that received the bad OTA update,
+# and how much it degrades them at full ramp. A charger on FIRMWARE_BAD runs
+# hotter and slightly less efficient - enough to register on the charger
+# engine's thermal/efficiency dimensions, milder than a "critical" station
+# profile. This is deliberately independent of the per-station profiles: even
+# a normal station can have a charger or two on the bad firmware, which is what
+# makes the version-risk rollup the thing that reveals the common cause.
+BAD_FIRMWARE_FRACTION = 0.12
+FW_TEMP_BOOST_C = 7.0
+FW_EFFICIENCY_PENALTY = 8.0
+
+
+def _charger_on_bad_firmware(station_id: str, dock_id: str) -> bool:
+    """Deterministic ~BAD_FIRMWARE_FRACTION of chargers, spread across all
+    stations. Stable across regenerations (hashlib, not the salted built-in
+    hash()) so the same chargers carry the bad firmware every build."""
+    import hashlib
+
+    h = int(hashlib.md5(f"FW-{station_id}-{dock_id}".encode()).hexdigest()[:8], 16)
+    return (h % 1000) < int(BAD_FIRMWARE_FRACTION * 1000)
 OPERATOR_ID = "OP001"
 
 DEFAULT_STATUS_PROBS = {"CHARGING": 0.6525, "IDLE": 0.2706, "COMPLETED": 0.0409, "FAULT": 0.024, "OFFLINE": 0.0122}
@@ -355,6 +376,20 @@ def generate_charger_and_battery(
         duration = rng.integers(200, 4400, n_steps).astype(float)
         energy = output_power * duration / 3600.0
 
+        # Bad-firmware regression (cross-station cohort). Ramped over the same
+        # recent window as everything else, since the OTA rollout is recent and
+        # symptoms begin after it - so it shows against the charger's own clean
+        # baseline instead of being absorbed into it.
+        charger_firmware = FIRMWARE_VERSION
+        if _charger_on_bad_firmware(station_id, dock_id):
+            charger_firmware = FIRMWARE_BAD
+            charger_temp = np.where(
+                is_active | is_fault, clip(charger_temp + FW_TEMP_BOOST_C * ramp, 25, 78), charger_temp
+            )
+            efficiency = np.where(
+                is_active | is_fault, clip(efficiency - FW_EFFICIENCY_PENALTY * ramp, 40.0, 99.0), efficiency
+            )
+
         comm_status = np.where(is_offline, "OFFLINE", "ONLINE")
         fault_code = np.where(is_fault, "CHG_TEMP_HIGH", "")
         session_id = [f"CS{int(ts.timestamp())}{dock_id}" for ts in timestamps]
@@ -384,7 +419,7 @@ def generate_charger_and_battery(
                     "charging_duration_sec": duration.astype(int),
                     "fault_code": fault_code,
                     "communication_status": comm_status,
-                    "firmware_version": FIRMWARE_VERSION,
+                    "firmware_version": charger_firmware,
                 }
             )
         )

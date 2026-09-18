@@ -66,6 +66,19 @@ SEED = 42
 MANUFACTURERS = ["OEM-A", "OEM-B", "OEM-C"]
 MODELS = ["EV Model A", "EV Model B", "EV Model C"]
 
+# Vehicle controller/app software versions. "2.1.0" is the stable release the
+# fleet runs; "2.2.0" is a newer OTA rollout with a regression - vehicles on
+# it draw more energy and run their motor hotter. Assigned INDEPENDENTLY of
+# the EV-01..04 degradation profiles below, and biased toward otherwise-normal
+# vehicles, so the firmware cohort is a distinct story: individually these
+# look like scattered battery/motor issues, but they share one software
+# version - which the version-risk rollup surfaces as the common cause.
+FIRMWARE_STABLE = "2.1.0"
+FIRMWARE_BAD = "2.2.0"
+# Whole-vehicle equipment warranty term in months (distinct from the battery
+# warranty). Cycled across the fleet.
+EQUIPMENT_WARRANTY_MONTHS = [24, 36, 48]
+
 # Battery warranty terms - Phase 1 addendum did not specify these, but battery
 # warranty is the single most consequential registry fact for an EV operator,
 # so it is added here. Each term is (months, distance_km), the standard EV
@@ -161,10 +174,17 @@ def build_vehicle_registry(
                     f"{chr(65 + i % 26)}{chr(65 + (i // 26) % 26)}{(i % 9000) + 1000}"
                 ),
                 "home_station_id": home_station,
+                # Controller/app software. Every 5th vehicle (~20%) is on the
+                # bad OTA release; the rest on the stable one.
+                "firmware_version": FIRMWARE_BAD if i % 5 == 0 else FIRMWARE_STABLE,
+                # manufacture (built) < installation (fitted) < commissioning
+                # (in service) - the three distinct §4 lifecycle dates.
+                "manufacture_date": (commissioned - pd.Timedelta(days=int(rng.integers(40, 90)))).date(),
                 # Installed a little before it was commissioned into service -
                 # the two dates are distinct in §4 and should not be identical.
                 "installation_date": (commissioned - pd.Timedelta(days=int(rng.integers(2, 21)))).date(),
                 "commissioning_date": commissioned.date(),
+                "warranty_months": EQUIPMENT_WARRANTY_MONTHS[i % len(EQUIPMENT_WARRANTY_MONTHS)],
                 # Battery warranty runs from commissioning. months/distance are
                 # the two limits; whichever is reached first ends the warranty.
                 "battery_warranty_start": commissioned.date(),
@@ -173,6 +193,7 @@ def build_vehicle_registry(
                 "status": "ACTIVE",
                 "_profile": profiles[i],
                 "_severity": 0.0 if profiles[i] == "normal" else SEVERITY_TIERS[severity_cursor % len(SEVERITY_TIERS)],
+                "_firmware_bad": i % 5 == 0,
             }
         )
         if profiles[i] != "normal":
@@ -244,6 +265,7 @@ def generate_telemetry(
     is_perf = profile == "battery_performance"
     is_motor = profile == "motor_thermal"
     is_conn = profile == "connectivity"
+    is_bad_fw = registry["_firmware_bad"].to_numpy(dtype=bool)
 
     home_coords = np.array([coordinates_for_station(s) for s in registry["home_station_id"]])
     # Per-vehicle constant offsets so two vehicles are never identical.
@@ -262,12 +284,34 @@ def generate_telemetry(
         # Per-vehicle, not per-step: the ramp's SHAPE over time is shared, its
         # magnitude is this vehicle's own severity tier.
         ramp = ramp_all[step_idx] * severity
+        # Firmware regression uses the RAW window ramp, NOT the profile-scaled
+        # one above: a bad-firmware vehicle degrades because of its software,
+        # independently of whether it also carries an EV-01..04 profile. Using
+        # `ramp` here would zero the effect for every normal-profile vehicle
+        # (severity 0), which is exactly the pure-firmware cohort that should
+        # show it.
+        fw_ramp = ramp_all[step_idx]
 
         # --- degradation multipliers, zero until the degrade window --------
         thermal_boost = is_thermal * ramp * 9.0            # §7: battery temp up
         thermal_var = is_thermal * ramp * 2.5              # §7: variance up
         perf_energy = 1.0 + is_perf * ramp * 0.38          # §8: consumption up
         perf_range = 1.0 - is_perf * ramp * 0.30           # §8: range down
+        # Bad-firmware regression: worse power management after the OTA update.
+        # Ramped over the same recent window as the profiles (the rollout is
+        # recent), so it shows against the vehicle's own clean baseline rather
+        # than being absorbed into it. Multiplies onto energy and adds to motor
+        # temperature - a plausible software-side power-management fault.
+        fw_energy = 1.0 + is_bad_fw * fw_ramp * 0.42
+        fw_motor_boost = is_bad_fw * fw_ramp * 12.0
+        # A power-management firmware bug heats the pack too (more current
+        # churn), which touches the battery dimension - §11's heaviest at 0.30.
+        # This is what lets a pure-firmware vehicle actually reach AT_RISK
+        # rather than being capped at LOW by the lighter energy/motor dims. The
+        # side effect is that individually these look like battery-thermal
+        # cases - which is precisely the point of the version-risk rollup:
+        # it reveals the shared cause the per-vehicle score cannot.
+        fw_batt_boost = is_bad_fw * fw_ramp * 5.5
         motor_boost = is_motor * ramp * 16.0               # §9: motor temp up
         motor_current_boost = 1.0 + is_motor * ramp * 0.35 # §9: motor current up
         conn_loss = is_conn * ramp                         # §10: link degrades
@@ -297,7 +341,7 @@ def generate_telemetry(
         # coupled to the SOC drain below, since using more energy really
         # does discharge the pack faster.
         trip_conditions = np.clip(rng.normal(1.0, 0.14, n_v), 0.55, 1.7)
-        effective_wh_per_km = wh_per_km * perf_energy * trip_conditions / veh_eff
+        effective_wh_per_km = wh_per_km * perf_energy * fw_energy * trip_conditions / veh_eff
         energy_kwh = step_km * effective_wh_per_km / 1000.0
         odometer = odometer + step_km
 
@@ -319,7 +363,7 @@ def generate_telemetry(
         motor_current = np.where(running, 18.0 * load * motor_current_boost + rng.normal(0, 1.2, n_v), 0.0)
         motor_temp = np.where(
             running,
-            base_motor_temp + veh_motor_offset + load * 6.0 + rng.normal(0, 2.0, n_v) + motor_boost,
+            base_motor_temp + veh_motor_offset + load * 6.0 + rng.normal(0, 2.0, n_v) + motor_boost + fw_motor_boost,
             np.clip(base_motor_temp - 20.0 + veh_motor_offset + rng.normal(0, 1.5, n_v), 20.0, None),
         )
 
@@ -330,6 +374,7 @@ def generate_telemetry(
             + np.where(charging, 2.5, 0.0)
             + rng.normal(0, 1.0 + thermal_var, n_v)
             + thermal_boost
+            + fw_batt_boost
         )
         voltage = 54.0 + (soc / 100.0) * 9.0 + rng.normal(0, 0.25, n_v)
         current = np.where(charging, rng.normal(12.0, 1.5, n_v), -motor_current)
@@ -437,7 +482,7 @@ def main() -> None:
     registry = build_vehicle_registry(args.vehicles, station_ids, rng)
     telemetry = generate_telemetry(registry, timestamps, args.step_minutes, rng)
 
-    registry.drop(columns=["_profile", "_severity"]).to_csv(out_dir / "vehicle_master.csv", index=False)
+    registry.drop(columns=["_profile", "_severity", "_firmware_bad"]).to_csv(out_dir / "vehicle_master.csv", index=False)
     # Ground truth for validation only. Deliberately NOT in
     # ai/ingestion/schemas.py's CSV_FILES or OPTIONAL_CSV_FILES, so the
     # platform never ingests it and cannot score against the answer key.
@@ -461,6 +506,8 @@ def main() -> None:
     print(f"\n  realised daily distance: {per_vehicle_daily:.1f} km/vehicle/day "
           f"(config nominal {nominal_daily:.0f}, {drift:.0%} off)"
           + ("   <-- RECALIBRATE P_RUNNING" if drift > 0.15 else ""))
+    fw = registry["firmware_version"].value_counts().to_dict()
+    print(f"\n  firmware split: {fw}  (bad-firmware cohort shows an energy/motor regression)")
     print("\n  baked-in profiles:")
     for name, count in registry["_profile"].value_counts().items():
         tiers = sorted(registry[registry["_profile"] == name]["_severity"].unique())

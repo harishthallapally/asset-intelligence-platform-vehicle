@@ -14,6 +14,7 @@ from backend.schemas import (
     FailureReason,
     FieldActionCreateRequest,
     FieldActionResponse,
+    FirmwareVersionRisk,
     FleetAlert,
     OperationsSummary,
     PredictiveWarning,
@@ -110,3 +111,13 @@ def failure_reasons(
     """"Top Failure Reasons" — % breakdown of currently detected anomaly
     signals across the fleet. scope=battery (default) or scope=asset."""
     return repository.get_top_failure_reasons(limit=limit, scope=scope)
+
+
+@router.get("/firmware-risk", response_model=FirmwareVersionRisk)
+def firmware_risk():
+    """Version-risk rollup: at-risk rate per firmware/software release, with
+    any over-represented version flagged as a likely bad rollout. Turns
+    scattered per-asset failures into one finding - "these aren't N separate
+    problems, they're all on version X". Covers the asset types whose firmware
+    varies (chargers, 2W EVs)."""
+    return repository.get_firmware_version_risk()

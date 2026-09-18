@@ -46,6 +46,58 @@ def _last_seen_by_asset(charger_data: pd.DataFrame | None) -> pd.Series:
     return df.groupby("asset_id")["timestamp"].max()
 
 
+def _stable_seed(asset_id: str) -> int:
+    """A deterministic per-asset integer, reproducible across processes.
+    Python's built-in hash() is salted per run, so it CANNOT be used for
+    values baked into a table that must match between ingestion runs - this
+    uses hashlib, like ai/reference.py keys city assignment on trailing
+    digits for the same reason."""
+    import hashlib
+
+    return int(hashlib.md5(asset_id.encode()).hexdigest()[:8], 16)
+
+
+def _synthesize_lifecycle(asset_id: str) -> dict:
+    """A coherent manufacture -> install -> commission lifecycle plus an
+    equipment warranty term, synthesized deterministically for QIS docks.
+
+    station_dock_master carries none of these (see "Input CSV format"), and
+    the addendum asks for manufacture date / warranty across every asset type.
+    Synthesized the same way `location` is - deterministic, reproducible, and
+    clearly demo data - rather than fabricated per run. Manufacture dates
+    spread across ~2 years so the fleet shows a realistic age range."""
+    seed = _stable_seed(asset_id)
+    manufacture = pd.Timestamp("2023-01-01") + pd.Timedelta(days=seed % 730)
+    installation = manufacture + pd.Timedelta(days=30 + (seed // 730) % 60)
+    commissioning = installation + pd.Timedelta(days=5 + (seed // 43800) % 25)
+    warranty_months = [24, 36, 36, 60][seed % 4]
+    # ISO strings, not date objects: asset_master is a concat of QIS rows and
+    # vehicle rows, and the vehicle dates arrive from CSV as strings - mixing
+    # date objects and strings in one column makes it un-serializable to
+    # Parquet. Strings are what every reader downstream already expects.
+    return {
+        "manufacture_date": str(manufacture.date()),
+        "installation_date": str(installation.date()),
+        "commissioning_date": str(commissioning.date()),
+        "warranty_months": warranty_months,
+    }
+
+
+def _firmware_by_asset(charger_data: pd.DataFrame | None) -> pd.Series:
+    """asset_id -> the charger firmware version it most often reports. This is
+    real data (charger_data.firmware_version), surfaced at registry level so
+    the version-risk rollup can group assets by the software they run."""
+    if charger_data is None or charger_data.empty or "firmware_version" not in charger_data.columns:
+        return pd.Series(dtype=object)
+    df = charger_data[["station_id", "dock_id", "firmware_version"]].copy()
+    df["asset_id"] = _qis_asset_id(df["station_id"].astype(str), df["dock_id"].astype(str))
+    # mode per asset (most frequent version reported), robust to a mid-window
+    # firmware change leaving a few rows on the old version.
+    return df.groupby("asset_id")["firmware_version"].agg(
+        lambda s: s.mode().iloc[0] if not s.mode().empty else None
+    )
+
+
 def build_asset_master(
     station_dock_master: pd.DataFrame,
     charger_data: pd.DataFrame | None = None,
@@ -64,13 +116,13 @@ def build_asset_master(
     §15's Command Center filter offer "All / QIS / 2W EV" without either
     asset type knowing anything about the other.
 
-    manufacturer / model / installation_date / commissioning_date are left
-    null for QIS docks: station_dock_master carries no such columns (see
-    "Input CSV format") and nothing downstream derives them. Deliberately
-    NOT synthesized the way `location` is — ai/reference.py fills location
-    because the Network view genuinely needs somewhere to place an asset,
-    whereas no screen renders a dock's manufacturer, so inventing one would
-    be fabricating client asset data for no gain.
+    manufacturer / model are left null for QIS docks (station_dock_master
+    carries no such columns and no screen renders them). manufacture_date /
+    installation_date / commissioning_date / warranty_months ARE synthesized
+    deterministically (see _synthesize_lifecycle) - the addendum asks for
+    manufacture date and warranty across every asset type, and these are
+    dates a maintenance view genuinely uses, unlike a made-up manufacturer
+    name. firmware_version comes from real charger telemetry.
     """
     assets = station_dock_master.copy()
     assets["asset_id"] = _qis_asset_id(assets["station_id"].astype(str), assets["dock_id"].astype(str))
@@ -90,6 +142,13 @@ def build_asset_master(
     assets["status"] = "ACTIVE"
     assets["operational_status"] = assets["dock_status"]
     assets["last_seen"] = assets["asset_id"].map(_last_seen_by_asset(charger_data))
+
+    # Firmware from real charger telemetry; lifecycle dates + warranty
+    # synthesized deterministically (see _synthesize_lifecycle).
+    assets["firmware_version"] = assets["asset_id"].map(_firmware_by_asset(charger_data))
+    lifecycle = assets["asset_id"].map(_synthesize_lifecycle)
+    for field in ("manufacture_date", "installation_date", "commissioning_date", "warranty_months"):
+        assets[field] = [lc[field] for lc in lifecycle]
 
     return order_asset_columns(assets, QIS_EXTENSION_COLUMNS)
 

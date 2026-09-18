@@ -71,6 +71,10 @@ ASSET_SUMMARY_COLUMNS = [
     "longitude",
     "installation_date",
     "commissioning_date",
+    "manufacture_date",
+    "warranty_months",
+    "warranty_status",
+    "firmware_version",
     "status",
     "operational_status",
     "last_seen",
@@ -160,6 +164,73 @@ def _split_semicolon(value: str | None) -> list[str]:
     return [part.strip() for part in value.split(";") if part.strip()]
 
 
+# General equipment warranty (time-based) for EVERY asset type - distinct from
+# the 2W EV battery warranty (which also has a distance limit). Registry facts
+# (manufacture_date / warranty_months) live on asset_master; status is derived
+# here against the fleet's latest data date, the same as-of the battery
+# warranty uses, so both are reproducible rather than drifting with the clock.
+def _asset_warranty_asof() -> pd.Timestamp | None:
+    master = _safe_load("asset_master")
+    if master.empty or "last_seen" not in master.columns:
+        return None
+    ls = pd.to_datetime(master["last_seen"], errors="coerce")
+    return ls.max() if ls.notna().any() else None
+
+
+def _build_asset_warranty() -> pd.DataFrame:
+    """asset_id -> equipment warranty {start, end, months, days_remaining,
+    status}. Warranty starts at commissioning (falling back to installation,
+    then manufacture) and runs warranty_months. Time-only: general equipment
+    warranty has no mileage clause, unlike the EV battery warranty."""
+    cols = ["asset_id", "warranty_start", "warranty_end", "warranty_months",
+            "warranty_days_remaining", "warranty_status", "warranty_as_of"]
+    master = _safe_load("asset_master")
+    if master.empty or "warranty_months" not in master.columns:
+        return pd.DataFrame(columns=cols).set_index("asset_id")
+    as_of = _asset_warranty_asof()
+    if as_of is None:
+        return pd.DataFrame(columns=cols).set_index("asset_id")
+
+    df = master[["asset_id"]].copy()
+    start = pd.to_datetime(master.get("commissioning_date"), errors="coerce")
+    start = start.fillna(pd.to_datetime(master.get("installation_date"), errors="coerce"))
+    start = start.fillna(pd.to_datetime(master.get("manufacture_date"), errors="coerce"))
+    months = pd.to_numeric(master["warranty_months"], errors="coerce")
+    end = start + pd.to_timedelta(months * 30.44, unit="D")
+
+    df["warranty_start"] = start.dt.date.astype(str).where(start.notna())
+    df["warranty_end"] = end.dt.date.astype(str).where(end.notna())
+    df["warranty_months"] = months
+    df["warranty_days_remaining"] = (end - as_of).dt.days
+    status = pd.Series("IN_WARRANTY", index=df.index)
+    status[df["warranty_days_remaining"] <= WARRANTY_EXPIRING_SOON_DAYS] = "EXPIRING_SOON"
+    status[df["warranty_days_remaining"] <= 0] = "EXPIRED"
+    status[df["warranty_days_remaining"].isna()] = None
+    df["warranty_status"] = status
+    df["warranty_as_of"] = str(as_of.date())
+    return df.set_index("asset_id")
+
+
+def _asset_warranty_frame() -> pd.DataFrame:
+    return _memoize_derived("asset_warranty", ["asset_master"], _build_asset_warranty)
+
+
+def get_asset_warranty(asset_id: str) -> dict | None:
+    """Equipment-warranty block for one asset (any type)."""
+    frame = _asset_warranty_frame()
+    if asset_id not in frame.index:
+        return None
+    row = frame.loc[asset_id]
+    return {
+        "start": _sanitize(row["warranty_start"]),
+        "end": _sanitize(row["warranty_end"]),
+        "months": _sanitize(row["warranty_months"]),
+        "days_remaining": _sanitize(row["warranty_days_remaining"]),
+        "status": _sanitize(row["warranty_status"]),
+        "as_of": _sanitize(row["warranty_as_of"]),
+    }
+
+
 def get_asset_overview() -> pd.DataFrame:
     """One row per asset: master info + health + anomaly + risk, left-joined
     on asset_master so an asset always appears even if a later stage hasn't
@@ -227,6 +298,10 @@ def get_asset_overview() -> pd.DataFrame:
             how="left",
         )
 
+
+    warranty = _asset_warranty_frame()
+    if not warranty.empty:
+        df = df.merge(warranty[["warranty_status"]], left_on="asset_id", right_index=True, how="left")
     return df
 
 
@@ -287,6 +362,7 @@ def get_asset_detail(asset_id: str) -> dict | None:
         detail["business_impact"] = None
         detail["suggested_checks"] = []
 
+    detail["warranty"] = get_asset_warranty(asset_id)
     return detail
 
 
@@ -2236,10 +2312,14 @@ VEHICLE_SUMMARY_COLUMNS = [
     "manufacturer",
     "model",
     "registration_number",
+    "firmware_version",
     "location",
     "latitude",
     "longitude",
     "home_station_id",
+    "manufacture_date",
+    "warranty_months",
+    "warranty_status",
     "status",
     "operational_status",
     "last_seen",
@@ -2464,6 +2544,12 @@ def get_vehicle_overview() -> pd.DataFrame:
             warranty[["battery_warranty_status"]], left_on="asset_id", right_index=True, how="left"
         )
 
+    asset_warranty = _asset_warranty_frame()
+    if not asset_warranty.empty:
+        df = df.merge(
+            asset_warranty[["warranty_status"]], left_on="asset_id", right_index=True, how="left"
+        )
+
     return df
 
 
@@ -2572,6 +2658,7 @@ def get_vehicle_detail(asset_id: str) -> dict | None:
         detail["recommended_action"] = None
         detail["suggested_checks"] = []
 
+    detail["warranty"] = get_asset_warranty(resolved)
     detail["battery_warranty"] = get_vehicle_battery_warranty(resolved)
     detail["latest_telemetry"] = _latest_vehicle_reading(resolved)
     detail["telemetry_profile"] = [
@@ -2786,4 +2873,115 @@ def get_asset_type_counts() -> dict:
     return {
         "total": int(len(master)),
         "by_asset_type": {str(k): int(v) for k, v in counts.items()},
+    }
+
+
+# ===========================================================================
+# Firmware / software version-risk rollup - the "is this a bad rollout?" view.
+#
+# Per-asset scoring answers "is THIS asset at risk"; it cannot see that ten
+# at-risk assets share one software version. This groups scored assets by
+# firmware_version and flags a version whose at-risk rate runs well above the
+# asset type's own baseline - turning ten scattered failures into one finding:
+# a bad firmware rollout. Covers the asset types whose firmware actually varies
+# (chargers and 2W EVs); a version that is fleet-wide uniform has nothing to
+# correlate.
+# ===========================================================================
+
+# A version is flagged when its at-risk rate is at least this multiple of the
+# asset type's baseline AND it has at least this many assets - so a single
+# unlucky asset on a rare version cannot raise a false alarm.
+FIRMWARE_RISK_RATE_MULTIPLE = 2.0
+FIRMWARE_RISK_MIN_ASSETS = 5
+
+
+def _charger_firmware_by_uid() -> pd.Series:
+    """charger_uid -> firmware version, from real charger telemetry."""
+    cd = _safe_load("charger_data")
+    if cd.empty or "firmware_version" not in cd.columns:
+        return pd.Series(dtype=object)
+    df = cd[["station_id", "charger_id", "firmware_version"]].copy()
+    df["charger_uid"] = df["station_id"].astype(str) + "-" + df["charger_id"].astype(str)
+    return df.groupby("charger_uid")["firmware_version"].agg(
+        lambda x: x.mode().iloc[0] if not x.mode().empty else None
+    )
+
+
+def _version_risk_for(risk_df: pd.DataFrame, id_col: str, firmware: pd.Series, label: str) -> dict | None:
+    """One asset type's version breakdown. `firmware` maps id_col -> version."""
+    if risk_df.empty or firmware.empty:
+        return None
+    df = risk_df[[id_col, "risk_score", "risk_category"]].copy()
+    df["firmware_version"] = df[id_col].map(firmware)
+    df = df[df["firmware_version"].notna()]
+    if df.empty:
+        return None
+
+    df["_at_risk"] = df["risk_category"].isin(["HIGH", "CRITICAL"])
+    total = len(df)
+    baseline_rate = float(df["_at_risk"].mean())
+
+    versions = []
+    for version, g in df.groupby("firmware_version"):
+        rate = float(g["_at_risk"].mean())
+        flagged = (
+            len(g) >= FIRMWARE_RISK_MIN_ASSETS
+            and baseline_rate > 0
+            and rate >= FIRMWARE_RISK_RATE_MULTIPLE * baseline_rate
+        )
+        versions.append(
+            {
+                "firmware_version": str(version),
+                "asset_count": int(len(g)),
+                "at_risk_count": int(g["_at_risk"].sum()),
+                "at_risk_rate": round(rate, 3),
+                "avg_risk_score": round(float(g["risk_score"].mean()), 1),
+                "flagged": bool(flagged),
+            }
+        )
+    versions.sort(key=lambda v: v["at_risk_rate"], reverse=True)
+    flagged_versions = [v["firmware_version"] for v in versions if v["flagged"]]
+
+    return {
+        "asset_type": label,
+        "total_assets": total,
+        "baseline_at_risk_rate": round(baseline_rate, 3),
+        "distinct_versions": len(versions),
+        "flagged_versions": flagged_versions,
+        "versions": versions,
+    }
+
+
+def get_firmware_version_risk() -> dict:
+    """Version-risk rollup across the asset types whose firmware varies.
+    `flagged_versions` at the top level is the headline: any software release
+    behaving like a bad rollout."""
+    breakdowns = []
+
+    charger = _version_risk_for(
+        _safe_load("charger_predictive_risk"), "charger_uid", _charger_firmware_by_uid(), "CHARGER"
+    )
+    if charger is not None:
+        breakdowns.append(charger)
+
+    vehicle_registry = _vehicle_registry()
+    vehicle_fw = (
+        vehicle_registry.set_index("asset_id")["firmware_version"]
+        if not vehicle_registry.empty and "firmware_version" in vehicle_registry.columns
+        else pd.Series(dtype=object)
+    )
+    vehicle = _version_risk_for(_safe_load("vehicle_predictive_risk"), "asset_id", vehicle_fw, "2W_EV")
+    if vehicle is not None:
+        breakdowns.append(vehicle)
+
+    all_flagged = [
+        {"asset_type": b["asset_type"], "firmware_version": v}
+        for b in breakdowns
+        for v in b["flagged_versions"]
+    ]
+
+    return {
+        "as_of": _current_scored_at(),
+        "flagged": all_flagged,
+        "by_asset_type": breakdowns,
     }
