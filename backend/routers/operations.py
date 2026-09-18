@@ -19,7 +19,11 @@ from backend.schemas import (
     OperationsSummary,
     PredictiveWarning,
     RecommendationItem,
+    MaintenanceDueItem,
+    RecurrenceAlert,
+    RegionalConnectivity,
     RiskListItem,
+    SeasonalAlert,
 )
 
 router = APIRouter(prefix="/operations", tags=["operations"])
@@ -69,8 +73,37 @@ def predictive_warnings(
 def risk_list(
     sort_by: str = Query("risk", pattern="^(risk|impact|priority|location)$"),
     order: str = Query("desc", pattern="^(asc|desc)$"),
+    limit: int = Query(10, ge=1, le=500, description="Rows to return. Pass a larger value for the full list."),
+    asset_type: str | None = Query(None, description="Filter to one type: STATION | CHARGER | DOCK | BATTERY"),
+    mix: str = Query(
+        "balanced",
+        pattern="^(balanced|strict)$",
+        description=(
+            "balanced (default) round-robins the worst of each asset type so all four are "
+            "represented; strict returns the raw global ranking. Only applies to the default "
+            "risk/desc sort with no asset_type filter."
+        ),
+    ),
 ):
-    return repository.get_risk_list(sort_by=sort_by, order=order)
+    """Top risks across EVERY asset type - stations, chargers, docks and
+    batteries - ranked together, not docks alone.
+
+    Ranking uses the telemetry risk_score, the only score all four types
+    share. The station-only composite_* overlay (see /stations/{id}) is
+    deliberately not applied here - it would let a station outrank a battery
+    on evidence a battery has no way to carry.
+
+    Default mix is "balanced" because the fleet has 3,124 batteries against 26
+    stations: a strict top-10 comes back 8 batteries deep, which is accurate
+    but useless as a fleet overview. Pass mix=strict for the raw ranking, or
+    asset_type=BATTERY to drill into one type.
+    """
+    try:
+        return repository.get_risk_list(
+            sort_by=sort_by, order=order, limit=limit, asset_type=asset_type, mix=mix
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
 @router.get("/recommendations", response_model=list[RecommendationItem])
@@ -121,3 +154,80 @@ def firmware_risk():
     problems, they're all on version X". Covers the asset types whose firmware
     varies (chargers, 2W EVs)."""
     return repository.get_firmware_version_risk()
+
+
+@router.get("/seasonal-alerts", response_model=list[SeasonalAlert])
+def seasonal_alerts(
+    min_severity: str = Query(
+        "HIGH",
+        pattern="^(LOW|MODERATE|HIGH)$",
+        description="Minimum severity. Pass LOW for the full list.",
+    ),
+):
+    """Cold-weather risk projection for stations in cities that get cold enough
+    to affect charge acceptance.
+
+    Unlike /operations/predictive-warnings, this is NOT derived from telemetry.
+    The sample window is May-August and ambient temperature is effectively
+    identical across all stations, so winter exposure cannot be observed in the
+    data. This endpoint combines a location climate reference with each
+    station's OWN observed charge duration to project the impact - every row
+    carries basis="seasonal_projection" and a note saying so. See
+    ai/engines/seasonal_risk.py.
+
+    Defaults to HIGH so the response is the short "act on these" list; pass
+    min_severity=LOW for every affected station.
+    """
+    return repository.get_seasonal_alerts(min_severity=min_severity)
+
+
+@router.get("/maintenance-due", response_model=list[MaintenanceDueItem])
+def maintenance_due(
+    include_ok: bool = Query(False, description="Also return stations that are on schedule."),
+):
+    """Preventive-maintenance queue, ordered worst-first.
+
+    Calendar-driven, NOT telemetry-driven - which is the point: a station can
+    read perfectly healthy on every live signal and still be months past its
+    service date, and no other engine here can see that. Every row carries
+    basis="service_schedule". See ai/engines/maintenance_due.py.
+    """
+    return repository.get_maintenance_due(include_ok=include_ok)
+
+
+@router.get("/recurrence-alerts", response_model=list[RecurrenceAlert])
+def recurrence_alerts(
+    min_severity: str = Query("LOW", pattern="^(LOW|MODERATE|HIGH)$"),
+):
+    """Patterns learned from each station's incident history.
+
+    Two patterns, distinguished by the `pattern` field:
+      * seasonal_recurrence - the same season broke this station in multiple
+        years, and that season is here (or close) again.
+      * frequent_failure - a high failure rate, projected forward by
+        mean-time-between-failures.
+
+    Neither is derivable from telemetry: the window is 91 days, so it cannot
+    span seasons or years (see ai/reference_maintenance.py). Every row carries
+    basis="incident_history" plus live_* fields holding the station's CURRENT
+    health and risk, so you can see whether live telemetry corroborates the
+    history or contradicts it.
+    """
+    return repository.get_recurrence_alerts(min_severity=min_severity)
+
+
+@router.get("/regional-connectivity", response_model=list[RegionalConnectivity])
+def regional_connectivity(
+    min_severity: str = Query("LOW", pattern="^(LOW|MODERATE|HIGH)$"),
+    include_healthy: bool = Query(False, description="Also return regions with no connectivity problem."),
+):
+    """Connectivity rolled up by region instead of by station.
+
+    Answers what a per-station row cannot: when a station drops off the
+    network, is it that cabinet or is the whole area degraded? A region-wide
+    drop points at shared backhaul/grid rather than field work on one station.
+    Derived entirely from live telemetry - basis="live_telemetry".
+    """
+    return repository.get_regional_connectivity(
+        min_severity=min_severity, include_healthy=include_healthy
+    )

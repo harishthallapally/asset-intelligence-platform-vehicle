@@ -215,6 +215,122 @@ BATTERY_SCENARIO_LABELS = {
     "station_performance": "Battery capacity / performance degradation",
 }
 
+# ---------------------------------------------------------------------------
+# Station-granularity equivalents (station_id, e.g. QIS014 - see
+# ai/features/station_engineering.py / ai/engines/station_health.py).
+#
+# A station carries none of the dock's power-electronics telemetry and none
+# of the battery's cell telemetry - it has swap throughput, aggregate
+# charging behaviour, HVAC, and its own alert stream. So this is a third
+# metric table, and the same 4 requirement-doc scenario CODES are remapped
+# onto station_health.py's four dimensions, which line up 1:1 with
+# station_risk.py's four failure categories:
+#   cooling              -> environment  (HVAC/temperature)  -> "environment"
+#   charging             -> charging     (charge duration/faults)
+#                                            -> "charging_degradation"
+#   connectivity         -> reliability  (alert/fault frequency; a station's
+#                           closest equivalent to "can't be relied on to
+#                           report/respond") -> "reliability"
+#   station_performance  -> throughput   (swap count/success)
+#                                            -> "throughput_degradation"
+#
+# Each list pairs the dimension's UNAMBIGUOUS metric (the one whose anomaly
+# label station_risk.py's UNAMBIGUOUS_SIGNAL_CATEGORY maps straight to the
+# intended category) with its quiet sibling, so the whole dimension moves
+# rather than half of it.
+STATION_SCENARIO_METRICS: dict[str, list[tuple[str, str]]] = {
+    "cooling": [
+        ("hvac_temperature_mean", "high_bad"),  # unambiguous - "environment"
+        ("hvac_humidity_mean", "high_bad"),
+    ],
+    "charging": [
+        ("charging_duration_mean", "high_bad"),  # unambiguous - "charging_degradation"
+        ("charger_fault_count", "high_bad"),
+    ],
+    "connectivity": [
+        ("alert_count", "high_bad"),  # unambiguous - "reliability"
+        ("critical_alert_count", "high_bad"),
+    ],
+    "station_performance": [
+        ("swap_count", "low_bad"),  # unambiguous - "throughput_degradation"
+        ("swap_success_rate", "low_bad"),
+    ],
+}
+
+# Same dimension-dilution problem as CRITICAL_SCENARIO_METRICS above: no
+# single station dimension carries enough weight to drag the overall score
+# under 50 on its own (throughput .35, reliability .25, charging .20,
+# environment .20 - ai/engines/station_health.py), so reaching CRITICAL means
+# spilling into the other three.
+#
+# The station engine avoids the battery table's known label-drift limitation
+# by construction, using a rule the other two tables don't have available:
+# every station dimension has exactly one LOUD metric (its anomaly label maps
+# to a category in station_risk.py's UNAMBIGUOUS_SIGNAL_CATEGORY) and one
+# QUIET one that maps nowhere. The spill below only ever touches the QUIET
+# metric of each non-target dimension. That halves those dimensions - enough
+# weight to cross the line - while leaving the +25 unambiguous-signal boost
+# uniquely on the target category, so `likely_issue` cannot drift.
+#
+# The one unavoidable exception is throughput, whose BOTH metrics are loud.
+# Where a scenario spills into throughput it uses swap_success_rate alone and
+# eats the +25 on throughput_degradation; the arithmetic still leaves the
+# target category comfortably ahead (target ~104-125 vs throughput ~75),
+# verified empirically - see scripts/validate_station_degradation_scenario.py.
+#
+# swap_success_rate rather than swap_count for that spill, deliberately: a
+# COUNT clamps at 0 (METRIC_CLAMP), and since the ramp only reaches full
+# severity on the final day while the scoring window averages all 7, a
+# clamped-at-zero count lands around -3.5sigma window-averaged - well short
+# of the ~6-7sigma where the health curve saturates. A rate has headroom
+# inside its own clamp and reaches ~-7sigma, which is the difference between
+# the spilled dimension landing at ~73 (not enough to cross the line) and at
+# ~50 (enough). Measured, not assumed.
+STATION_CRITICAL_SCENARIO_METRICS: dict[str, list[tuple[str, str]]] = {
+    # environment(.20) + half of throughput(.35), charging(.20), reliability(.25)
+    "cooling": STATION_SCENARIO_METRICS["cooling"]
+    + [
+        ("swap_success_rate", "low_bad"),  # throughput dim - a station running hot completes fewer swaps
+        ("charger_fault_count", "high_bad"),  # charging dim, quiet half
+        ("critical_alert_count", "high_bad"),  # reliability dim, quiet half
+    ],
+    # charging(.20) + half of throughput, environment, reliability
+    "charging": STATION_SCENARIO_METRICS["charging"]
+    + [
+        ("swap_success_rate", "low_bad"),  # throughput dim - slow charging throttles swaps
+        # hvac_temperature_mean, not the quiet hvac_humidity_mean sibling: a
+        # struggling charging subsystem physically dumps heat, and humidity
+        # clamps at 100% so it saturates poorly (same clamp problem as
+        # swap_count above). This does hand `environment` its +25, but that
+        # only takes it to ~85 against charging_degradation's ~115.
+        ("hvac_temperature_mean", "high_bad"),
+        ("critical_alert_count", "high_bad"),  # reliability dim, quiet half
+    ],
+    # reliability(.25) + half of throughput, charging, environment
+    "connectivity": STATION_SCENARIO_METRICS["connectivity"]
+    + [
+        ("swap_success_rate", "low_bad"),  # throughput dim
+        ("charger_fault_count", "high_bad"),  # charging dim, quiet half
+        ("hvac_temperature_mean", "high_bad"),  # environment dim
+    ],
+    # throughput(.35) + half of charging, environment, reliability. Needs no
+    # loud spill at all - its own dimension is the heaviest one.
+    "station_performance": STATION_SCENARIO_METRICS["station_performance"]
+    + [
+        ("charger_fault_count", "high_bad"),  # charging dim, quiet half
+        ("hvac_humidity_mean", "high_bad"),  # environment dim, quiet half
+        ("critical_alert_count", "high_bad"),  # reliability dim, quiet half
+    ],
+}
+
+STATION_SCENARIO_LABELS = {
+    "cooling": "Station HVAC / thermal degradation",
+    "charging": "Station-wide charging degradation",
+    "connectivity": "Station reliability / alert-storm degradation",
+    "station_performance": "Station performance degradation",
+}
+
+
 # Requirements §6.5 gives Severity as a named control (High/Medium/Low). Each
 # level is a sigma multiplier applied to the asset's own baseline std - large
 # enough that the health/anomaly engines' ~1.5-2sigma detection thresholds
@@ -372,6 +488,10 @@ METRIC_STD_FLOOR = {
     "reading_count": 0.5,
     "error_count": 0.2,
     "deep_discharge_count": 0.2,
+    # Station-only metrics (STATION_SCENARIO_METRICS above).
+    "swap_count": 1.0,
+    "hvac_temperature_mean": 0.5,
+    "hvac_humidity_mean": 1.0,
 }
 
 # Clamp ranges so an injected value never leaves its metric's physically
@@ -412,6 +532,9 @@ METRIC_CLAMP = {
     "reading_count": (0.0, None),
     "error_count": (0.0, None),
     "deep_discharge_count": (0.0, None),
+    "swap_count": (0.0, None),
+    "hvac_temperature_mean": (0.0, None),
+    "hvac_humidity_mean": (0.0, 100.0),  # relative humidity, percent
 }
 
 # Requirements §14 example: "Duration: 5 days". Kept <= the 7-day exclusion
@@ -432,14 +555,17 @@ SCENARIO_METRICS_BY_KIND: dict[str, dict[str, list[tuple[str, str]]]] = {
     "dock": SCENARIO_METRICS,
     "battery": BATTERY_SCENARIO_METRICS,
     "vehicle": VEHICLE_SCENARIO_METRICS,
+    "station": STATION_SCENARIO_METRICS,
 }
 CRITICAL_SCENARIO_METRICS_BY_KIND: dict[str, dict[str, list[tuple[str, str]]]] = {
     "dock": CRITICAL_SCENARIO_METRICS,
     "battery": BATTERY_CRITICAL_SCENARIO_METRICS,
     "vehicle": VEHICLE_CRITICAL_SCENARIO_METRICS,
+    "station": STATION_CRITICAL_SCENARIO_METRICS,
 }
 SCENARIO_LABELS_BY_KIND: dict[str, dict[str, str]] = {
     "dock": SCENARIO_LABELS,
     "battery": BATTERY_SCENARIO_LABELS,
     "vehicle": VEHICLE_SCENARIO_LABELS,
+    "station": STATION_SCENARIO_LABELS,
 }

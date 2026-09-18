@@ -83,3 +83,68 @@ def coordinates_for_station(station_id: str) -> tuple[float, float]:
     its printed location can never drift apart."""
     _city, _state, lat, lon = INDIAN_CITIES[_city_index(station_id)]
     return lat, lon
+
+
+# ---------------------------------------------------------------------------
+# Winter climate norms, for the seasonal risk layer (ai/engines/seasonal_risk.py).
+#
+# This is REFERENCE data, not something derived from the telemetry, and the
+# distinction matters: the sample datasets carry an ambient temperature that is
+# statistically identical at every station (measured: 0.09C spread across all
+# 26) and span May-August only, so there is no geographic or seasonal signal in
+# them to learn a winter forecast from. A cold-weather warning therefore has to
+# come from a climate calendar plus each station's own observed behaviour - and
+# is labelled that way everywhere it surfaces, rather than being presented as a
+# telemetry finding.
+#
+# Values are approximate published mean daily MINIMUM temperatures for
+# December-January, the coldest part of the Indian winter. They are round
+# numbers on purpose: the point is the tier a city falls in, not a forecast to
+# one decimal place.
+CITY_WINTER_MIN_C: dict[str, float] = {
+    # Northern plains - the only tier cold enough to affect battery chemistry
+    "Chandigarh": 6.0,
+    "Delhi": 7.0,
+    "Lucknow": 8.0,
+    "Jaipur": 8.0,
+    "Patna": 9.0,
+    # Central - cool, borderline
+    "Bhopal": 10.0,
+    "Indore": 10.0,
+    "Nashik": 10.0,
+    "Guwahati": 11.0,
+    "Pune": 11.0,
+    "Ahmedabad": 12.0,
+    "Nagpur": 13.0,
+    "Vadodara": 13.0,
+    "Kolkata": 14.0,
+    # Southern / coastal - no meaningful cold-weather exposure
+    "Surat": 15.0,
+    "Hyderabad": 15.0,
+    "Bengaluru": 15.0,
+    "Bhubaneswar": 15.0,
+    "Mysuru": 16.0,
+    "Mumbai": 17.0,
+    "Visakhapatnam": 19.0,
+    "Coimbatore": 19.0,
+    "Chennai": 20.0,
+    "Kochi": 23.0,
+    "Thiruvananthapuram": 23.0,
+}
+
+# Cold weather bites from December in the northern plains; January is the
+# coldest month. Onset is modelled as 1 December so "days until impact" is a
+# concrete, checkable date rather than a vague season.
+WINTER_ONSET_MONTH = 12
+WINTER_ONSET_DAY = 1
+
+
+def city_for_station(station_id: str) -> str:
+    """Just the city part of location_for_station() - "QIS003" -> "Delhi"."""
+    return location_for_station(station_id).split(",")[0].strip()
+
+
+def winter_min_for_station(station_id: str) -> float | None:
+    """Reference winter minimum (C) for a station's city, or None if the city
+    has no entry."""
+    return CITY_WINTER_MIN_C.get(city_for_station(station_id))

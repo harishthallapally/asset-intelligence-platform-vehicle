@@ -48,6 +48,24 @@ HEALTH_CHECKS: dict[str, list[MetricCheck]] = {
 }
 
 
+# A dimension score of exactly 0 is a display problem, not a maths problem.
+# It is reachable - deviation_penalty_vectorized() clips at 0, so any metric
+# more than ~6.7 sigma off its own baseline saturates there - and 371 of them
+# exist across the fleet. But "0" in a UI reads as "no data" or "sensor
+# broken" rather than "as bad as this dimension gets", which is the opposite
+# of the intended message on the worst assets in the fleet.
+#
+# Safe to floor because 0 is never how missing data is represented here: a
+# dimension whose metrics are all absent falls back to 100.0 (see the
+# dim_values fallback below), never 0. So flooring cannot mask a gap in the
+# data - it only changes how a genuinely saturated dimension reads.
+#
+# Applied to the value used for BOTH the reported *_score column and the
+# overall weighted sum, so the two stay consistent: a reader adding up the
+# weighted dimensions still gets the reported health_score.
+MIN_DIMENSION_SCORE = 10.0
+
+
 def compute_dimension_health_scores(
     scoring_features: pd.DataFrame,
     baselines: pd.DataFrame,
@@ -112,7 +130,14 @@ def compute_dimension_health_scores(
             label_cols.append(label_col)
 
         dim_col = f"__dim_{dimension}"
-        merged[dim_col] = merged[sub_score_cols].mean(axis=1, skipna=True).fillna(100.0) if sub_score_cols else 100.0
+        if sub_score_cols:
+            # .fillna(100.0): no usable metric for this dimension on this asset
+            # -> treat as unpenalised, NOT as zero. The floor below therefore
+            # only ever lifts a genuinely saturated dimension.
+            dim_values = merged[sub_score_cols].mean(axis=1, skipna=True).fillna(100.0)
+            merged[dim_col] = dim_values.clip(lower=MIN_DIMENSION_SCORE)
+        else:
+            merged[dim_col] = 100.0
         dimension_cols[dimension] = dim_col
 
     # Weights always sum to 1.0 for every HEALTH_WEIGHTS-shaped dict in this

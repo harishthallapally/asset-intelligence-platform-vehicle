@@ -25,6 +25,16 @@ from ai.datastore import load_processed_table
 from ai.engines.battery_health import compute_battery_health_scores
 from ai.engines.field_actions import create_field_action, list_field_actions
 from ai.engines.scoring_utils import classify_health
+from ai.engines.maintenance_due import compute_maintenance_status
+from ai.engines.recurrence_risk import compute_recurrence_alerts
+from ai.engines.regional_connectivity import compute_regional_connectivity
+from ai.engines.seasonal_risk import compute_seasonal_alerts
+from ai.engines.station_insights import (
+    apply_insight_overlay,
+    build_station_insights,
+    insight_signal_strings,
+    select_primary_insight,
+)
 from ai.features.baselines import compute_baselines, compute_latest_window, compute_trends
 from ai.features.battery_engineering import BATTERY_BASELINE_METRICS, TREND_METRICS
 from ai.features.battery_pipeline import BATTERY_MAX_METRICS
@@ -505,38 +515,198 @@ def get_operations_summary() -> dict:
     }
 
 
-def get_risk_list(sort_by: str = "risk", order: str = "desc") -> list[dict]:
-    recs = _safe_load("asset_recommendations")
-    if recs.empty:
-        return []
+# The four independently-scored asset types, and where each one's risk and
+# recommendation rows live. Every table carries the same score columns
+# (risk_score / risk_category / priority / likely_issue / prediction_window /
+# scored_at), which is what makes a single ranked list across them possible.
+UNIFIED_RISK_SOURCES = {
+    "STATION": {"risk": "station_predictive_risk", "recs": "station_recommendations", "id": "station_id"},
+    "CHARGER": {"risk": "charger_predictive_risk", "recs": "charger_recommendations", "id": "charger_uid"},
+    "DOCK": {"risk": "asset_predictive_risk", "recs": "asset_recommendations", "id": "asset_id"},
+    "BATTERY": {"risk": "battery_predictive_risk", "recs": "battery_recommendations", "id": "battery_id"},
+}
 
-    overview = get_asset_overview()
-    df = recs.merge(overview[["asset_id", "location"]], on="asset_id", how="left")
+_UNIFIED_RISK_COLUMNS = [
+    "asset_type",
+    "asset_id",
+    "station_id",
+    "location",
+    "risk_score",
+    "risk_category",
+    "likely_issue",
+    "business_impact",
+    "priority",
+    "prediction_window",
+    "scored_at",
+]
+
+
+def _unified_risk_frame() -> pd.DataFrame:
+    """Every scored asset of every type in one frame, ranked comparably.
+
+    Deliberately reads charger_predictive_risk rather than relabelling a dock
+    row as a charger the way get_predictive_warnings() still does - that
+    behaviour predates the real charger engine (ai/engines/charger_*.py) and
+    would put the same score in the list twice under two names.
+
+    Ranking uses the telemetry risk_score, the only score all four types
+    share. The station composite_* overlay (ai/engines/station_insights.py) is
+    deliberately NOT applied here: it exists only for stations, so folding it
+    in would let a station outrank a battery on evidence the battery has no
+    way to carry. Station overlay lives on the station endpoints.
+    """
+
+    def build() -> pd.DataFrame:
+        battery_station = {}
+        placement = _latest_battery_placement()
+        if not placement.empty:
+            battery_station = placement.set_index("battery_id")["station_id"].to_dict()
+
+        dock_master = _safe_load("asset_master")
+        dock_station = (
+            dock_master.set_index("asset_id")["station_id"].to_dict()
+            if not dock_master.empty and "station_id" in dock_master.columns
+            else {}
+        )
+
+        frames = []
+        for asset_type, cfg in UNIFIED_RISK_SOURCES.items():
+            risk = _safe_load(cfg["risk"])
+            if risk.empty:
+                continue
+            df = risk.rename(columns={cfg["id"]: "asset_id"}).copy()
+
+            recs = _safe_load(cfg["recs"])
+            if not recs.empty and "business_impact" in recs.columns:
+                df = df.merge(
+                    recs.rename(columns={cfg["id"]: "asset_id"})[["asset_id", "business_impact"]],
+                    on="asset_id",
+                    how="left",
+                )
+            else:
+                df["business_impact"] = None
+
+            # Every row gets a station_id and a location so the combined list
+            # is dispatchable - a battery id alone tells a field team nothing.
+            if asset_type == "STATION":
+                df["station_id"] = df["asset_id"]
+            elif asset_type == "CHARGER":
+                # charger_uid is "<station_id>-<charger_id>" (see charger router)
+                df["station_id"] = df["asset_id"].str.rsplit("-", n=1).str[0]
+            elif asset_type == "BATTERY":
+                df["station_id"] = df["asset_id"].map(battery_station)
+            else:
+                df["station_id"] = df["asset_id"].map(dock_station)
+
+            df["location"] = df["station_id"].map(
+                lambda s: location_for_station(s) if isinstance(s, str) and s else None
+            )
+            df["asset_type"] = asset_type
+            frames.append(df.reindex(columns=_UNIFIED_RISK_COLUMNS))
+
+        if not frames:
+            return pd.DataFrame(columns=_UNIFIED_RISK_COLUMNS)
+        return pd.concat(frames, ignore_index=True)
+
+    return _memoize_derived(
+        "unified_risk_frame",
+        tuple(cfg["risk"] for cfg in UNIFIED_RISK_SOURCES.values())
+        + tuple(cfg["recs"] for cfg in UNIFIED_RISK_SOURCES.values())
+        + ("battery_data", "asset_master"),
+        build,
+    )
+
+
+def _balanced_pick(df: pd.DataFrame, limit: int) -> pd.DataFrame:
+    """Round-robin the highest-risk remaining row from each asset type until
+    `limit` is filled, then re-sort the winners by risk.
+
+    Why this is the default: the fleet has 3,124 batteries against 26
+    stations, 390 docks and 384 chargers, so a straight global top-10 comes
+    back 8 batteries deep - technically the ten highest scores, but useless as
+    a fleet overview and not the "combination of stations, chargers, batteries
+    and docks" this list is meant to be. Round-robin guarantees every type is
+    represented while still taking each type's worst first. Pass mix="strict"
+    for the raw global ranking.
+    """
+    by_type = {t: g.sort_values("risk_score", ascending=False) for t, g in df.groupby("asset_type")}
+    cursors = dict.fromkeys(by_type, 0)
+    order = [t for t in UNIFIED_RISK_SOURCES if t in by_type]  # stable, declaration order
+    picked: list[pd.Series] = []
+
+    while len(picked) < limit and order:
+        progressed = False
+        for asset_type in list(order):
+            if len(picked) >= limit:
+                break
+            group = by_type[asset_type]
+            i = cursors[asset_type]
+            if i >= len(group):
+                order.remove(asset_type)
+                continue
+            picked.append(group.iloc[i])
+            cursors[asset_type] = i + 1
+            progressed = True
+        if not progressed:
+            break
+
+    if not picked:
+        return df.head(0)
+    return pd.DataFrame(picked).sort_values("risk_score", ascending=False)
+
+
+def get_risk_list(
+    sort_by: str = "risk",
+    order: str = "desc",
+    limit: int | None = None,
+    asset_type: str | None = None,
+    mix: str = "balanced",
+) -> list[dict]:
+    """Risk-ranked list pooled across ALL four asset types.
+
+    Was dock-only (it read asset_recommendations alone), which meant the
+    "top risks" screen never showed a station, charger or battery even when
+    those outranked every dock - the fleet's worst battery scores 86.5 against
+    the worst dock's 77.0.
+
+    `mix` only applies when sort_by="risk" and a limit is set - the other
+    sorts are explicit orderings the caller asked for, and truncating those
+    round-robin would silently reorder them.
+    """
+    df = _unified_risk_frame()
+    if df.empty:
+        return []
+    df = df.copy()
+
+    if asset_type:
+        wanted = asset_type.upper()
+        if wanted not in UNIFIED_RISK_SOURCES:
+            raise ValueError(
+                f"Invalid asset_type: {asset_type}. Choose one of {sorted(UNIFIED_RISK_SOURCES)}."
+            )
+        df = df[df["asset_type"] == wanted]
 
     ascending = order == "asc"
     if sort_by == "risk":
         df = df.sort_values("risk_score", ascending=ascending)
     elif sort_by == "impact":
         df = df.assign(_impact_rank=df["business_impact"].map(IMPACT_ORDER).fillna(99))
-        df = df.sort_values("_impact_rank", ascending=ascending)
+        # Secondary sort by risk, or every "High" impact row ties and the
+        # order inside the band is whatever concat happened to produce.
+        df = df.sort_values(["_impact_rank", "risk_score"], ascending=[ascending, False])
     elif sort_by == "priority":
-        df = df.sort_values("priority", ascending=ascending)
+        df = df.sort_values(["priority", "risk_score"], ascending=[ascending, False])
     elif sort_by == "location":
-        df = df.sort_values("location", ascending=ascending)
+        df = df.sort_values(["location", "risk_score"], ascending=[ascending, False], na_position="last")
     else:
         raise ValueError(f"Invalid sort_by: {sort_by}")
 
-    cols = [
-        "asset_id",
-        "location",
-        "risk_score",
-        "risk_category",
-        "likely_issue",
-        "business_impact",
-        "priority",
-        "scored_at",
-    ]
-    return _records(df[cols])
+    if limit is not None:
+        if mix == "balanced" and sort_by == "risk" and order == "desc" and not asset_type:
+            df = _balanced_pick(df, limit)
+        else:
+            df = df.head(limit)
+    return _records(df[_UNIFIED_RISK_COLUMNS])
 
 
 def get_recommendations(priority: str | None = None) -> list[dict]:
@@ -1047,10 +1217,10 @@ def list_station_scores() -> list[dict]:
     if df.empty:
         return []
     cols = [c for c in STATION_SCORE_COLUMNS if c in df.columns]
-    return _records(df[cols])
+    return [_attach_station_insights(r, include_insights=False) for r in _records(df[cols])]
 
 
-def get_station_detail(station_id: str) -> dict | None:
+def get_station_detail(station_id: str, include_context: bool = False) -> dict | None:
     overview = get_station_scores_overview()
     row = overview[overview["station_id"] == station_id]
     if row.empty:
@@ -1093,7 +1263,7 @@ def get_station_detail(station_id: str) -> dict | None:
         detail["business_impact"] = None
         detail["suggested_checks"] = []
 
-    return detail
+    return _attach_station_insights(detail, include_insights=True, include_context=include_context)
 
 
 def get_station_risk_list(sort_by: str = "risk", order: str = "desc") -> list[dict]:
@@ -2985,3 +3155,236 @@ def get_firmware_version_risk() -> dict:
         "flagged": all_flagged,
         "by_asset_type": breakdowns,
     }
+
+
+# ---------------------------------------------------------------------------
+# Seasonal (cold-weather) alerts
+# ---------------------------------------------------------------------------
+# Distinct from get_predictive_warnings() above: those are telemetry-driven and
+# report deviations the data already shows. These are calendar-driven and
+# project a condition the data has NOT seen (this window is May-August; there
+# is no winter in it, and ambient temperature is effectively identical at every
+# station). Kept on its own endpoint so the two can never be conflated - see
+# ai/engines/seasonal_risk.py for the full reasoning and the impact model.
+
+
+def get_seasonal_alerts(min_severity: str | None = None) -> list[dict]:
+    features = _safe_load("station_daily_features")
+    if features.empty:
+        return []
+    return compute_seasonal_alerts(features, min_severity=min_severity)
+
+
+# ---------------------------------------------------------------------------
+# Calendar-, history- and region-level views
+# ---------------------------------------------------------------------------
+# These three sit alongside get_predictive_warnings() rather than inside it,
+# for the same reason get_seasonal_alerts() does: each answers a question the
+# telemetry-driven engines structurally cannot. Maintenance status comes from
+# the service calendar, recurrence from the incident log (the telemetry window
+# is 91 days and cannot span seasons or years), and regional connectivity from
+# a grouping no per-station row can express. Every row carries a `basis`.
+
+
+def _station_as_of() -> date:
+    """The dataset's own newest date. Every one of these engines counts days
+    from the DATA's present, never the wall clock, so a demo on a stale
+    dataset still tells a self-consistent story."""
+    features = _safe_load("station_daily_features")
+    if features.empty:
+        return date.today()
+    return pd.to_datetime(features["date"]).max().date()
+
+
+def get_maintenance_due(include_ok: bool = False) -> list[dict]:
+    return compute_maintenance_status(as_of=_station_as_of(), include_ok=include_ok)
+
+
+def _live_station_context() -> dict[str, dict]:
+    """Current health/risk per station, so a history-based finding can be read
+    against what the telemetry says right now."""
+    health = _safe_load("station_health_scores")
+    risk = _safe_load("station_predictive_risk")
+    ctx: dict[str, dict] = {}
+    if not health.empty:
+        for row in health.itertuples(index=False):
+            ctx[row.station_id] = {
+                "health_score": float(row.health_score),
+                "health_classification": row.classification,
+            }
+    if not risk.empty:
+        for row in risk.itertuples(index=False):
+            ctx.setdefault(row.station_id, {}).update(
+                {"risk_score": float(row.risk_score), "risk_category": row.risk_category}
+            )
+    return ctx
+
+
+def get_recurrence_alerts(min_severity: str | None = None) -> list[dict]:
+    health = _safe_load("station_health_scores")
+    station_ids = sorted(health["station_id"].unique()) if not health.empty else []
+    return compute_recurrence_alerts(
+        station_ids=station_ids,
+        as_of=_station_as_of(),
+        live_context=_live_station_context(),
+        min_severity=min_severity,
+    )
+
+
+def get_regional_connectivity(min_severity: str | None = None, include_healthy: bool = False) -> list[dict]:
+    return compute_regional_connectivity(
+        get_stations_overview(), min_severity=min_severity, include_healthy=include_healthy
+    )
+
+
+# ---------------------------------------------------------------------------
+# Station AI-insight overlay
+# ---------------------------------------------------------------------------
+# Joins the four /operations/* non-telemetry views onto individual stations so
+# they appear on the station's own page, and derives the composite_* priority.
+# See ai/engines/station_insights.py for why the telemetry risk_score is left
+# untouched rather than being adjusted in place.
+
+
+def _station_telemetry_context() -> dict[str, dict]:
+    """Each station's own scoring-engine result, shaped for
+    ai/engines/station_insights.py's telemetry insight. Without this the
+    AI Insight panel is empty on every station whose problems are purely
+    telemetry-driven - which is all three CRITICAL stations."""
+    health = _safe_load("station_health_scores")
+    risk = _safe_load("station_predictive_risk")
+    anomaly = _safe_load("station_anomaly_scores")
+    recs = _safe_load("station_recommendations")
+    if health.empty:
+        return {}
+
+    ctx: dict[str, dict] = {}
+    for row in health.itertuples(index=False):
+        ctx[row.station_id] = {
+            "health_score": _sanitize(row.health_score),
+            "health_classification": row.classification,
+            "dimension_scores": {
+                "throughput": _sanitize(getattr(row, "throughput_score", None)),
+                "charging": _sanitize(getattr(row, "charging_score", None)),
+                "environment": _sanitize(getattr(row, "environment_score", None)),
+                "reliability": _sanitize(getattr(row, "reliability_score", None)),
+            },
+        }
+    if not anomaly.empty:
+        for row in anomaly.itertuples(index=False):
+            ctx.setdefault(row.station_id, {}).update(
+                {
+                    "anomaly_score": _sanitize(row.anomaly_score),
+                    "anomaly_severity": row.severity,
+                    "detected_signals": _split_semicolon(row.detected_signals),
+                }
+            )
+    if not risk.empty:
+        for row in risk.itertuples(index=False):
+            ctx.setdefault(row.station_id, {}).update(
+                {
+                    "risk_score": _sanitize(row.risk_score),
+                    "risk_category": row.risk_category,
+                    "likely_issue": row.likely_issue,
+                    "prediction_window": row.prediction_window,
+                    "risk_note": row.risk_note,
+                }
+            )
+    if not recs.empty:
+        for row in recs.itertuples(index=False):
+            ctx.setdefault(row.station_id, {})["suggested_checks"] = _split_semicolon(row.suggested_checks)
+    return ctx
+
+
+def _station_insight_index() -> dict[str, dict]:
+    """station_id -> {insights, overlay, signals}, built once per parquet
+    generation. Memoized on the same mtime stamp as the other derived caches -
+    the station page hits this per request and the underlying joins re-read
+    four tables."""
+
+    def build() -> dict[str, dict]:
+        as_of = _station_as_of()
+        maintenance = {m["station_id"]: m for m in compute_maintenance_status(as_of=as_of, include_ok=False)}
+
+        recurrences: dict[str, list[dict]] = {}
+        for rec in get_recurrence_alerts():
+            recurrences.setdefault(rec["station_id"], []).append(rec)
+
+        climate = {c["station_id"]: c for c in get_seasonal_alerts(min_severity="LOW")}
+
+        overview = get_stations_overview()
+        online_by_station = {r["station_id"]: bool(r.get("online", True)) for r in overview}
+        regional_by_station: dict[str, dict] = {}
+        for region in compute_regional_connectivity(overview, include_healthy=False):
+            for st in region["stations"]:
+                regional_by_station[st["station_id"]] = region
+
+        scores = get_station_scores_overview()
+        risk_by_station = (
+            {r["station_id"]: r.get("risk_score") for r in _records(scores[["station_id", "risk_score"]])}
+            if not scores.empty
+            else {}
+        )
+        telemetry_by_station = _station_telemetry_context()
+
+        index: dict[str, dict] = {}
+        for station_id in sorted(online_by_station):
+            insights = build_station_insights(
+                station_id,
+                maintenance=maintenance.get(station_id),
+                recurrences=recurrences.get(station_id),
+                regional=regional_by_station.get(station_id),
+                station_online=online_by_station.get(station_id, True),
+                climate=climate.get(station_id),
+                telemetry=telemetry_by_station.get(station_id),
+            )
+            index[station_id] = {
+                "insights": insights,
+                "overlay": apply_insight_overlay(risk_by_station.get(station_id), insights),
+                "signals": insight_signal_strings(insights),
+            }
+        return index
+
+    return _memoize_derived(
+        "station_insight_index",
+        (
+            "station_daily_features",
+            "station_health_scores",
+            "station_anomaly_scores",
+            "station_predictive_risk",
+            "station_recommendations",
+            "charger_data",
+        ),
+        build,
+    )
+
+
+def _attach_station_insights(
+    record: dict, include_insights: bool = True, include_context: bool = False
+) -> dict:
+    """Add composite_* (and optionally the insight list) to one station
+    record. Applied to BOTH the detail and the list endpoints so two screens
+    can never disagree about a station's priority.
+
+    `include_context=False` (the default) hides the LOW-severity, non-escalating
+    insights - see prune_context_insights(). The composite_* fields are taken
+    from the overlay computed over the FULL list, so what is displayed never
+    changes what is scored."""
+    entry = _station_insight_index().get(record.get("station_id"))
+    if entry is None:
+        record.update(apply_insight_overlay(record.get("risk_score"), []))
+        record["insight_count"] = 0
+        record["context_insight_count"] = 0
+        if include_insights:
+            record["ai_insights"] = []
+            record["insight_signals"] = []
+        return record
+
+    record.update(entry["overlay"])
+    shown = entry["insights"] if include_context else select_primary_insight(entry["insights"])
+    record["insight_count"] = len(shown)
+    record["context_insight_count"] = len(entry["insights"]) - len(shown)
+    if include_insights:
+        record["ai_insights"] = shown
+        record["insight_signals"] = insight_signal_strings(shown)
+    return record

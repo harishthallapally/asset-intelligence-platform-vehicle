@@ -49,8 +49,18 @@ def station_risk_list(
 
 
 @router.get("/{station_id}", response_model=StationScoreDetail)
-def get_station(station_id: str):
-    detail = repository.get_station_detail(station_id)
+def get_station(
+    station_id: str,
+    include_context: bool = Query(
+        False,
+        description=(
+            "Include LOW-severity, non-escalating insights (a healthy station's own "
+            "'no significant risk' line, a months-out climate projection). Hidden by "
+            "default so a real finding is not buried under filler."
+        ),
+    ),
+):
+    detail = repository.get_station_detail(station_id, include_context=include_context)
     if detail is None:
         raise HTTPException(status_code=404, detail=f"Station not found: {station_id}")
     return detail

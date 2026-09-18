@@ -81,13 +81,17 @@ def battery_count_for_station(index: int) -> int:
 
 # Rolling 91-day window: the generator always produces exactly 91 days from
 # this anchor (see generate()'s n_steps), so moving DATE_START forward shifts
-# the whole window rather than growing it - +16 days here dropped 2026-05-12..
-# 05-27 and added 2026-08-11..08-26, keeping the range at 91 dates and the row
-# counts unchanged. Nothing in this script depends on hour-of-day or weekday,
-# so a whole-day shift moves timestamps only; the seed (42) and every station
-# profile are untouched, and the DEGRADE_WINDOW_DAYS ramp moves with the
-# window (now 2026-08-17..08-26).
-DATE_START = pd.Timestamp("2026-05-28 00:00:00")
+# the whole window rather than growing it - the latest +15 days dropped
+# 2026-05-28..06-11 and added 2026-08-27..09-10, keeping the range at 91 dates
+# and the row counts unchanged. Nothing in this script depends on hour-of-day
+# or weekday, so a whole-day shift moves timestamps only; the seed (42) and
+# every station profile are untouched, and the DEGRADE_WINDOW_DAYS ramp moves
+# with the window (now 2026-09-01..09-10).
+#
+# Keep this anchor at (demo date - 90 days) so the newest row reads as "today"
+# in a live demo - every engine derives its `as_of` from the data's own max
+# date, never the wall clock, so a stale anchor silently ages the whole story.
+DATE_START = pd.Timestamp("2026-06-12 00:00:00")
 
 # A profile's offsets are only meaningful if they show up as a DEVIATION
 # from that asset's own baseline - and compute_baselines() (ai/features/
@@ -147,9 +151,28 @@ FAILURE_REASONS = ["COMMUNICATION_ERROR", "DOCK_ERROR", "BATTERY_LOCK_ERROR", "R
 
 # ---------------------------------------------------------------------------
 # Per-station profiles - deterministic assignment over the 26 stations so a
-# regenerate is reproducible. 14 normal / 2 fully OFFLINE / 2 CRITICAL /
-# 2 mild degradation / 2 connectivity issues / 2 battery issues /
-# 2 station-performance issues = 26.
+# regenerate is reproducible. 12 normal / 1 HVAC-critical / 1 charging-
+# critical / 2 fully OFFLINE / 2 CRITICAL / 2 mild degradation /
+# 2 connectivity issues / 2 battery issues / 2 station-performance
+# issues = 26.
+#
+# Each station's rng is seeded from rng_master in station-INDEX order,
+# independent of its profile (see generate()), and battery ids are handed out
+# by index too - so changing which profile an index gets leaves every other
+# station's generated rows bit-identical. That is what makes it safe to add a
+# profile to an existing dataset without disturbing an established demo
+# narrative (e.g. QIS018's throughput story, or BAT02153's).
+#
+# "hvac_critical" and "charging_critical" exist so the fleet shows three
+# DIFFERENT critical root causes rather than three of the same one -
+# QIS018 already covers throughput/swap degradation, and station_risk.py's
+# four failure categories are throughput / charging / environment /
+# reliability. Both follow the same construction rule the injection path uses
+# (ai/demo/scenarios.py's STATION_CRITICAL_SCENARIO_METRICS): drive the
+# TARGET dimension to ~0, then spill just enough into the other three to
+# cross the health<50 line - but spill only through signals that are NOT in
+# station_risk.py's UNAMBIGUOUS_SIGNAL_CATEGORY, so the +25 category boost
+# stays unique to the intended root cause and `likely_issue` cannot drift.
 #
 # The "critical" profile deliberately pushes temp/efficiency/connectivity/
 # battery signals hard AND simultaneously (not just one lever) - see the
@@ -172,7 +195,53 @@ FAILURE_REASONS = ["COMMUNICATION_ERROR", "DOCK_ERROR", "BATTERY_LOCK_ERROR", "R
 def build_profiles(station_ids: list[str]) -> dict[str, dict]:
     profiles: dict[str, dict] = {}
     for i, station_id in enumerate(station_ids):
-        if i in (14, 15):
+        if i == 11:
+            # Target dimension: environment (.20) - HVAC has lost the room.
+            # hvac_temp_offset drives the loud "Station temperature
+            # increasing" signal that pins likely_issue to "environment";
+            # humidity is its quiet sibling, moved so the whole dimension
+            # drops rather than half of it.
+            profiles[station_id] = {
+                "kind": "hvac_critical",
+                "hvac_temp_offset": 14.0,
+                "hvac_humidity_offset": 37.0,
+                # Spill, all via quiet signals: FAULT rows lift
+                # charger_fault_count (charging dim) without touching
+                # charging_duration; swap failures lift swap_success_rate
+                # (throughput dim). A hot cabinet plausibly causes both.
+                "status_probs": {**DEFAULT_STATUS_PROBS, "FAULT": 0.10, "CHARGING": 0.58},
+                "swap_failure_rate": 0.45,
+                "throughput_multiplier": 0.80,
+                # Kept low ON PURPOSE. At 2.0 the reliability dimension fell to
+                # ~19 and "reliability" (a 1.0-weight category that also gets a
+                # +25 boost from the alert signal) overtook "environment" as
+                # likely_issue - measured, not hypothetical. The spill has to be
+                # big enough to help cross health<50 and small enough to stay
+                # behind the intended root cause.
+                "alert_rate_multiplier": 1.15,
+                "temp_offset": 8.0,  # ambient heat soaks the chargers too
+            }
+        elif i == 13:
+            # Target dimension: charging (.20) - the charge path itself is
+            # failing. charging_duration_multiplier drives the loud "Charging
+            # duration increasing" signal that pins likely_issue to
+            # "charging_degradation"; FAULT rows move charger_fault_count,
+            # the dimension's other half.
+            profiles[station_id] = {
+                "kind": "charging_critical",
+                "charging_duration_multiplier": 1.9,
+                "status_probs": {**DEFAULT_STATUS_PROBS, "FAULT": 0.22, "CHARGING": 0.52},
+                "temp_offset": 12.0,
+                "efficiency_offset": -18.0,
+                # Spill. hvac_HUMIDITY only, deliberately not hvac_temperature
+                # - temperature is the loud environment signal and would hand
+                # "environment" a competing +25.
+                "hvac_humidity_offset": 32.0,
+                "swap_failure_rate": 0.32,
+                "throughput_multiplier": 0.80,
+                "alert_rate_multiplier": 1.3,  # see the hvac_critical note above
+            }
+        elif i in (14, 15):
             profiles[station_id] = {
                 "kind": "station_offline",
                 "status_probs": {"OFFLINE": 1.0},
@@ -374,6 +443,17 @@ def generate_charger_and_battery(
         ambient_temp = clip(rng.normal(27.0, 3.0, n_steps), 18, 38)
         soc = clip(rng.uniform(10, 100, n_steps), 5, 100)
         duration = rng.integers(200, 4400, n_steps).astype(float)
+        # "Charging duration increasing" (requirements §6.4) is the ONE station
+        # signal this generator previously had no lever for - duration was
+        # drawn as flat uniform noise for every station, so every station's
+        # charging_duration_mean sat at the same ~2300s with a tiny std and
+        # ai/engines/station_anomaly.py's charging-duration check could never
+        # fire from generated data. Ramped like every other degradation here
+        # (see DEGRADE_WINDOW_DAYS) so it reads as a recent deviation rather
+        # than a permanently slower station that the baseline would absorb.
+        duration_mult = profile.get("charging_duration_multiplier", 1.0)
+        if duration_mult > 1.0:
+            duration = duration * (1.0 + (duration_mult - 1.0) * ramp)
         energy = output_power * duration / 3600.0
 
         # Bad-firmware regression (cross-station cohort). Ramped over the same

@@ -434,17 +434,12 @@ def inject_scenario(
         if high is not None:
             target = min(target, high)
 
-        # The ramp writes fractional values, but several vehicle metrics are
-        # integer daily counts (comm_error_count, error_count,
-        # deep_discharge_count, charge_session_count, max_gap_minutes) whose
-        # column is int64 - pandas raises rather than silently truncate a
-        # float into an int column. Widen just this column to float before
-        # writing. Harmless for the dock/battery metrics, which are already
-        # float; and a fractional injected "count" is the right thing here -
-        # these feed z-score comparisons as continuous quantities, never as
-        # literal event counts.
-        if pd.api.types.is_integer_dtype(df[metric].dtype):
-            df[metric] = df[metric].astype(float)
+        # station_daily_features stores its count metrics as int64 (unlike the
+        # dock/battery tables, which are float throughout), and pandas raises
+        # LossySetitemError rather than silently truncating when a float is
+        # assigned into an int column. Round instead of letting the ramp write
+        # a fractional swap/alert count.
+        is_int_metric = pd.api.types.is_integer_dtype(df[metric].dtype)
 
         for i, idx in enumerate(tail_index, start=1):
             fraction = i / duration_days  # linear ramp - full severity by the final day
@@ -456,7 +451,7 @@ def inject_scenario(
                 new_value = max(new_value, low)
             if high is not None:
                 new_value = min(new_value, high)
-            df.at[idx, metric] = new_value
+            df.at[idx, metric] = int(round(new_value)) if is_int_metric else new_value
 
         applied_metrics.append(metric)
 

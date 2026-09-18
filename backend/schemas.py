@@ -167,15 +167,24 @@ class OperationsSummary(BaseModel):
 
 
 class RiskListItem(BaseModel):
-    """Predictive Operations screen row."""
+    """Predictive Operations screen row - one scored asset of ANY type.
 
+    `asset_type` is STATION | CHARGER | DOCK | BATTERY, and `asset_id` is
+    that type's own key (station_id, charger_uid "<station>-<charger>",
+    asset_id, or battery_id). `station_id`/`location` are resolved for every
+    type so a row is dispatchable on its own - a bare battery id tells a field
+    team nothing."""
+
+    asset_type: str
     asset_id: str
+    station_id: str | None = None
     location: str | None = None
     risk_score: float
     risk_category: str
     likely_issue: str | None = None
     business_impact: str | None = None
     priority: str
+    prediction_window: str | None = None
     scored_at: str | None = None  # when this row's score was last computed
 
 
@@ -409,6 +418,40 @@ class StationDimensionScores(BaseModel):
     reliability: float | None = None
 
 
+class AIInsight(BaseModel):
+    """One non-telemetry finding attached to a station. `category` is
+    maintenance_due | seasonal_recurrence | frequent_failure |
+    regional_connectivity | seasonal_climate; `basis` says where it came from
+    so it is never mistaken for a measured deviation."""
+
+    category: str
+    label: str
+    severity: str  # HIGH | MODERATE | LOW
+    basis: str
+    # False = shown on the page but deliberately does not move the composite
+    # priority, because its horizon is months out (e.g. the winter projection).
+    contributes_uplift: bool = True
+    headline: str
+    detail: str | None = None
+    recommended_action: str | None = None
+    note: str | None = None
+
+
+class StationCompositeRisk(BaseModel):
+    """Telemetry risk plus the AI-insight overlay. The plain risk_score /
+    risk_category / priority fields alongside these stay purely
+    telemetry-derived - see ai/engines/station_insights.py."""
+
+    insight_count: int = 0
+    risk_uplift: float = 0.0
+    composite_risk_score: float | None = None
+    composite_risk_category: str | None = None
+    composite_priority: str | None = None
+    composite_prediction_window: str | None = None
+    composite_escalated: bool = False
+    uplift_reasons: list[str] = []
+
+
 class StationScoreSummary(BaseModel):
     """One row of the station risk-ranked list - the station's own
     predictive score (ai/engines/station_*.py), as opposed to StationOverview
@@ -426,11 +469,28 @@ class StationScoreSummary(BaseModel):
     likely_issue: str | None = None
     prediction_window: str | None = None
     scored_at: str | None = None  # when this row's score was last computed
+    # Composite = telemetry risk + the AI-insight overlay. Present on the list
+    # as well as the detail so two screens can never disagree on priority.
+    insight_count: int = 0
+    # LOW-severity, non-escalating insights hidden from ai_insights - fetch
+    # them with ?include_context=true on the station detail.
+    context_insight_count: int = 0
+    risk_uplift: float = 0.0
+    composite_risk_score: float | None = None
+    composite_risk_category: str | None = None
+    composite_priority: str | None = None
+    composite_prediction_window: str | None = None
+    composite_escalated: bool = False
+    uplift_reasons: list[str] = []
 
 
 class StationScoreDetail(StationScoreSummary):
     dimension_scores: StationDimensionScores | None = None
+    # Telemetry anomaly signals ONLY - the non-telemetry findings live in
+    # ai_insights/insight_signals below, deliberately not merged in here.
     detected_signals: list[str] = []
+    ai_insights: list[AIInsight] = []
+    insight_signals: list[str] = []
     sla: str | None = None
     business_impact: str | None = None
     suggested_checks: list[str] = []
@@ -956,3 +1016,130 @@ class FirmwareVersionRisk(BaseModel):
     as_of: str | None = None
     flagged: list[FirmwareFlag]
     by_asset_type: list[FirmwareVersionBreakdown]
+
+
+class SeasonalAlert(BaseModel):
+    """Forward-looking cold-weather warning. NOT a telemetry finding: `basis`
+    is always "seasonal_projection" and `note` says so explicitly. The climate
+    numbers come from a location reference table; the observed/projected charge
+    durations come from this station's own recent data."""
+
+    station_id: str
+    location: str | None = None
+    city: str | None = None
+    severity: str  # HIGH | MODERATE | LOW
+    basis: str
+    driver: str
+    as_of: str
+    onset_date: str
+    days_until_onset: int
+    expected_winter_min_c: float
+    expected_charge_time_increase_pct: float
+    expected_usable_capacity_drop_pct: float
+    observed_charge_duration_sec: float | None = None
+    projected_charge_duration_sec: float | None = None
+    headline: str
+    suggested_checks: list[str] = []
+    note: str
+
+
+class MaintenanceDueItem(BaseModel):
+    """Preventive-maintenance status. `basis` is always "service_schedule" -
+    this comes from the service calendar, not from telemetry."""
+
+    station_id: str
+    location: str | None = None
+    status: str  # OVERDUE | DUE_SOON | ON_SCHEDULE
+    severity: str | None = None  # HIGH | MODERATE | LOW (null when ON_SCHEDULE)
+    basis: str
+    as_of: str
+    last_service_date: str
+    service_interval_days: int
+    next_due_date: str
+    days_overdue: int
+    days_until_due: int
+    days_since_last_service: int
+    vendor: str | None = None
+    headline: str
+    note: str
+
+
+class RecurrenceIncident(BaseModel):
+    date: str
+    category: str | None = None
+    downtime_hours: float | None = None
+    root_cause: str | None = None
+
+
+class RecurrenceAlert(BaseModel):
+    """A pattern read out of the station's incident history. `pattern` is
+    "seasonal_recurrence" (the same season broke it in multiple years) or
+    "frequent_failure" (a high failure rate, projected forward by MTBF).
+    `basis` is always "incident_history"; the live_* fields carry current
+    telemetry so history and live signal can be compared."""
+
+    station_id: str
+    location: str | None = None
+    pattern: str
+    severity: str
+    basis: str
+    as_of: str
+    headline: str
+    note: str
+    live_health_score: float | None = None
+    live_health_classification: str | None = None
+    live_risk_score: float | None = None
+    live_risk_category: str | None = None
+    # seasonal_recurrence only
+    season: str | None = None
+    recurrence_years: list[int] | None = None
+    recurrence_count: int | None = None
+    inside_season_window: bool | None = None
+    season_window_start: str | None = None
+    season_window_end: str | None = None
+    days_into_season_window: int | None = None
+    days_remaining_in_season_window: int | None = None
+    prior_incidents: list[RecurrenceIncident] | None = None
+    # frequent_failure only
+    incident_count: int | None = None
+    observed_span_days: int | None = None
+    observed_span_months: int | None = None
+    mtbf_days: float | None = None
+    shortest_gap_days: int | None = None
+    longest_gap_days: int | None = None
+    last_incident_date: str | None = None
+    days_since_last_incident: int | None = None
+    next_expected_date: str | None = None
+    days_until_next_expected: int | None = None
+    dominant_root_cause: str | None = None
+    dominant_root_cause_share: float | None = None
+    total_downtime_hours: float | None = None
+
+
+class RegionStation(BaseModel):
+    station_id: str
+    location: str | None = None
+    online: bool
+    chargers_online: int
+    chargers_offline: int
+
+
+class RegionalConnectivity(BaseModel):
+    """Connectivity grouped by region, so an area-wide outage reads
+    differently from one failed cabinet. Derived entirely from live telemetry."""
+
+    region: str
+    status: str  # DEGRADED | HEALTHY | SINGLE_STATION
+    severity: str | None = None
+    basis: str
+    station_count: int
+    stations_offline: int
+    offline_station_ids: list[str] = []
+    offline_share_pct: float
+    chargers_total: int
+    chargers_online: int
+    chargers_offline: int
+    charger_connectivity_pct: float
+    stations: list[RegionStation] = []
+    headline: str
+    note: str
