@@ -82,6 +82,10 @@ def compute_vehicle_anomaly_scores(
         baseline_row = baseline_index.loc[asset_id]
         components: list[float] = []
         detected_signals: list[str] = []
+        # Metrics whose point check fired, so the trend loop can suppress a
+        # redundant "<metric> trend rising" label when "<metric> increasing"
+        # is already shown - see the trend loop below.
+        point_fired_metrics: set[str] = set()
 
         for metric, direction, label in VEHICLE_ANOMALY_CHECKS:
             current = row.get(metric)
@@ -97,18 +101,25 @@ def compute_vehicle_anomaly_scores(
 
             if component >= z_threshold:
                 detected_signals.append(label)
+                point_fired_metrics.add(metric)
 
         for slope_col, threshold, label in TREND_SIGNALS:
             slope = row.get(slope_col)
             if pd.isna(slope):
                 continue
-            if threshold < 0:
-                if slope <= threshold:
-                    detected_signals.append(label)
-                    components.append(abs(slope / threshold))
-            elif slope >= threshold:
+            fired = slope <= threshold if threshold < 0 else slope >= threshold
+            if not fired:
+                continue
+            components.append(abs(slope / threshold) if threshold < 0 else slope / threshold)
+            # Suppress the trend label when this metric's point check already
+            # fired: "Battery temperature increasing" and "Battery temperature
+            # trend rising" are one finding to a reader. The trend still feeds
+            # the score (component appended above) - only the duplicate LABEL is
+            # dropped. A trend that fires on its own (point check quiet, or a
+            # trend-only metric like reading_count) keeps its label.
+            metric = slope_col[: -len("_slope")] if slope_col.endswith("_slope") else slope_col
+            if metric not in point_fired_metrics:
                 detected_signals.append(label)
-                components.append(slope / threshold)
 
         if components:
             # Normalize by a FIXED reference breadth, not len(components).
