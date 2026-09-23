@@ -28,7 +28,7 @@ from ai.engines.field_actions import create_field_action, list_field_actions
 from ai.engines.scoring_utils import classify_health
 from ai.engines.maintenance_due import compute_maintenance_status
 from ai.engines.recurrence_risk import build_incident_insights, compute_recurrence_alerts
-from ai.reference_maintenance import asset_incidents_for
+from ai.reference_maintenance import asset_incidents_for, curated_insights_for
 from ai.engines.regional_connectivity import compute_regional_connectivity
 from ai.engines.seasonal_risk import compute_seasonal_alerts
 from ai.engines.station_insights import (
@@ -231,13 +231,22 @@ def _asset_incident_insights(asset_id: str, subject: str) -> list[dict]:
     """Incident-history AI Insights (frequent-failure rate + seasonal
     recurrence) for a non-station asset, or [] if it has no history on record.
     Judged against the fleet's latest data date, like the warranty status."""
+    curated = curated_insights_for(asset_id)
     incidents = asset_incidents_for(asset_id)
-    if not incidents:
-        return []
-    as_of = _asset_warranty_asof()
-    if as_of is None:
-        return []
-    return build_incident_insights(asset_id, incidents, as_of.date(), subject=subject)
+    derived: list[dict] = []
+    if incidents:
+        as_of = _asset_warranty_asof()
+        if as_of is not None:
+            derived = build_incident_insights(asset_id, incidents, as_of.date(), subject=subject)
+    # Curated scenarios lead (they carry the operational story), incident-derived
+    # patterns follow.
+    return curated + derived
+
+
+def _stable_seed(unit_id: str) -> int:
+    """Deterministic per-id integer, reproducible across processes (hashlib,
+    not the salted built-in hash)."""
+    return int(hashlib.md5(unit_id.encode()).hexdigest()[:8], 16)
 
 
 def _synth_manufacture_warranty(unit_id: str) -> tuple[str, int]:
@@ -893,15 +902,15 @@ def get_battery_overview() -> pd.DataFrame:
             how="left",
         )
 
-    # §1-§3 registry fields. Battery firmware is real (battery_data), the rest
-    # synthesized deterministically per battery_id.
-    bd = _safe_load("battery_data")
-    fw = (
-        bd.groupby("battery_id")["battery_firmware_version"].agg(
-            lambda x: x.mode().iloc[0] if not x.mode().empty else None
-        )
-        if not bd.empty and "battery_firmware_version" in bd.columns
-        else pd.Series(dtype=object)
+    # §1-§3 registry fields, all synthesized per battery_id. Battery BMS
+    # firmware in the sample data is a single uniform version; spread it across
+    # a realistic set so assets don't all report the same firmware (item 2).
+    _bms_versions = ["2.0.6", "2.1.0", "2.1.0", "2.1.4", "2.2.0"]
+    fw = pd.Series(
+        {
+            bid: _bms_versions[_stable_seed(str(bid)) % len(_bms_versions)]
+            for bid in df["battery_id"].unique()
+        }
     )
     reg = _unit_registry_frame(df["battery_id"], fw)
     if not reg.empty:
@@ -2605,11 +2614,28 @@ VEHICLE_SUMMARY_COLUMNS = [
 VEHICLE_STALE_DAYS = 2
 
 
+# Item 3: a small cohort updated to the latest software (2.2.3), which shows
+# post-update abnormal behaviour (see CURATED_INSIGHTS). Overridden at read
+# time so the registry, the detail and the firmware-risk rollup all agree.
+VEHICLE_FIRMWARE_OVERRIDE = {
+    "EV-2W-1112": "2.2.3",
+    "EV-2W-1027": "2.2.3",
+    "EV-2W-1158": "2.2.3",
+    "EV-2W-1038": "2.2.3",
+    "EV-2W-1144": "2.2.3",
+}
+
+
 def _vehicle_registry() -> pd.DataFrame:
     master = _safe_load("asset_master")
     if master.empty or "asset_type" not in master.columns:
         return pd.DataFrame()
-    return master[master["asset_type"] == ASSET_TYPE_2W_EV].copy()
+    df = master[master["asset_type"] == ASSET_TYPE_2W_EV].copy()
+    if "firmware_version" in df.columns:
+        df["firmware_version"] = df.apply(
+            lambda r: VEHICLE_FIRMWARE_OVERRIDE.get(r["asset_id"], r["firmware_version"]), axis=1
+        )
+    return df
 
 
 def resolve_vehicle_id(asset_id: str) -> str | None:
@@ -2699,6 +2725,10 @@ def _build_vehicle_warranty() -> pd.DataFrame:
     start = pd.to_datetime(registry["battery_warranty_start"], errors="coerce")
     months = pd.to_numeric(registry["battery_warranty_months"], errors="coerce")
     distance_km = pd.to_numeric(registry["battery_warranty_distance_km"], errors="coerce")
+    # Item 7: battery warranty raised from 2 years to 3. The dataset's shortest
+    # tier was 24 months; treat those as 36 so no pack ships with a 2-year
+    # battery warranty.
+    months = months.replace(24, 36)
     df["battery_warranty_start"] = start.dt.date.astype(str)
     df["battery_warranty_months"] = months
     df["battery_warranty_distance_km"] = distance_km
@@ -3427,6 +3457,7 @@ def _station_insight_index() -> dict[str, dict]:
                 climate=climate.get(station_id),
                 telemetry=telemetry_by_station.get(station_id),
             )
+            insights = insights + curated_insights_for(station_id)  # item 4/6 curated scenarios
             index[station_id] = {
                 "insights": insights,
                 "overlay": apply_insight_overlay(risk_by_station.get(station_id), insights),

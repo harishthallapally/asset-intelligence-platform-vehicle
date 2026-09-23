@@ -190,17 +190,6 @@ ASSET_INCIDENTS: dict[str, list[dict]] = {
         {"date": "2026-08-24", "season": "monsoon", "category": "battery_thermal",
          "downtime_hours": 8.0, "root_cause": "Pack over-temperature shutdown - cell block B"},
     ],
-    # Monsoon connectivity dropouts across two years - a seasonal story.
-    "EV-2W-1015": [
-        {"date": "2025-07-14", "season": "monsoon", "category": "connectivity",
-         "downtime_hours": 3.5, "root_cause": "Telematics unit loses fix in heavy rain"},
-        {"date": "2025-08-22", "season": "monsoon", "category": "connectivity",
-         "downtime_hours": 4.0, "root_cause": "Telematics unit loses fix in heavy rain"},
-        {"date": "2026-07-09", "season": "monsoon", "category": "connectivity",
-         "downtime_hours": 5.0, "root_cause": "Telematics unit loses fix in heavy rain"},
-        {"date": "2026-08-19", "season": "monsoon", "category": "connectivity",
-         "downtime_hours": 4.5, "root_cause": "Water ingress into telematics enclosure"},
-    ],
     # Motor/controller heat events - a rate story with a dominant cause.
     "EV-2W-1032": [
         {"date": "2025-12-11", "season": "winter", "category": "motor_thermal",
@@ -248,6 +237,171 @@ ASSET_INCIDENTS: dict[str, list[dict]] = {
          "downtime_hours": 11.5, "root_cause": "Moisture in charger cabinet"},
     ],
 }
+
+
+# Curated AI-Insight scenarios (Phase 1 demo). Unlike the incident-history
+# insights above, these are scripted findings attached to named assets - a
+# firmware correlation, a post-update regression, an ineffective repair - that
+# express operational context the telemetry alone cannot. Each entry is already
+# in the AIInsight shape the asset panels render, so backend/repository.py only
+# has to append them.
+CURATED_INSIGHTS: dict[str, list[dict]] = {
+    # Item 1: firmware correlation - the seasonal story for this vehicle is
+    # replaced by "another vehicle on the same software has the same issue".
+    "EV-2W-1015": [
+        {
+            "category": "firmware_correlation", "label": "Fleet / firmware correlation",
+            "severity": "HIGH", "basis": "fleet_correlation", "contributes_uplift": True,
+            "headline": "Similar issue reported on another vehicle running the same software version 2.2.0",
+            "detail": (
+                "EV-2W-1075, also on firmware 2.2.0, is showing the same telematics / connectivity "
+                "degradation. Software 2.2.0 is over-represented among at-risk vehicles - this looks "
+                "like a software issue, not an isolated vehicle fault."
+            ),
+            "recommended_action": "Review the 2.2.0 rollout across the fleet before dispatching per-vehicle field work.",
+            "note": "Cross-vehicle correlation by software version, not a single-vehicle telemetry finding.",
+        },
+        # Item 5: ineffective repair
+        {
+            "category": "ineffective_repair", "label": "Prior repair ineffective",
+            "severity": "MODERATE", "basis": "field_report", "contributes_uplift": True,
+            "headline": "Instrument cluster unit replaced three months ago, but the issue persists",
+            "detail": (
+                "A cluster/telematics unit replacement was carried out ~3 months ago. The same "
+                "connectivity fault signature has returned, so the replacement did not address the root cause."
+            ),
+            "recommended_action": "Escalate beyond unit replacement - inspect harness/backhaul and the software path.",
+            "note": "From the field service log, cross-referenced with current telemetry.",
+        },
+    ],
+    # Item 3: abnormal behaviour after the latest software update (2.2.3)
+    "EV-2W-1112": [
+        {
+            "category": "firmware_regression", "label": "Post-update regression",
+            "severity": "HIGH", "basis": "firmware_correlation", "contributes_uplift": True,
+            "headline": "Abnormal behaviour observed after update to software version 2.2.3",
+            "detail": (
+                "This vehicle was updated to 2.2.3 (latest). Connectivity and power-management anomalies "
+                "began after the update - the behaviour was not present on the prior build."
+            ),
+            "recommended_action": "Consider rolling 2.2.3 back on this cohort and hold further rollout pending review.",
+            "note": "Regression correlated with the 2.2.3 update, not a standalone telemetry deviation.",
+        },
+    ],
+    "EV-2W-1158": [
+        {
+            "category": "firmware_regression", "label": "Post-update regression",
+            "severity": "HIGH", "basis": "firmware_correlation", "contributes_uplift": True,
+            "headline": "Abnormal behaviour observed after update to software version 2.2.3",
+            "detail": (
+                "Updated to 2.2.3 (latest). Battery / energy-management behaviour turned anomalous after "
+                "the update; earlier builds ran within range."
+            ),
+            "recommended_action": "Hold the 2.2.3 rollout; validate energy-management calibration on this build.",
+            "note": "Regression correlated with the 2.2.3 update.",
+        },
+    ],
+    "EV-2W-1144": [
+        {
+            "category": "firmware_regression", "label": "Post-update regression",
+            "severity": "MODERATE", "basis": "firmware_correlation", "contributes_uplift": True,
+            "headline": "Abnormal behaviour observed after update to software version 2.2.3",
+            "detail": "Updated to 2.2.3 (latest); telematics anomalies appeared post-update.",
+            "recommended_action": "Include in the 2.2.3 rollback cohort.",
+            "note": "Regression correlated with the 2.2.3 update.",
+        },
+    ],
+    # Item 4: "observed three times in the last three months"
+    "EV-2W-1005": [
+        {
+            "category": "recurring_pattern", "label": "Recurring pattern",
+            "severity": "HIGH", "basis": "incident_history", "contributes_uplift": True,
+            "headline": "This pattern has been observed three times in the last three months",
+            "detail": (
+                "The same battery-thermal signature recurred in the last three monthly cycles. A repeating "
+                "pattern at this cadence points to a root cause that has not been cleared."
+            ),
+            "recommended_action": "Treat as a recurring root cause, not three separate events.",
+            "note": "Pattern recurrence from the service log plus telemetry.",
+        },
+    ],
+    "QIS019-CHG06": [
+        {
+            "category": "recurring_pattern", "label": "Recurring pattern",
+            "severity": "HIGH", "basis": "incident_history", "contributes_uplift": True,
+            "headline": "This pattern has been observed three times in the last three months",
+            "detail": "The cooling-fan / thermal fault has recurred in each of the last three months on this charger.",
+            "recommended_action": "Replace the recurring component and verify the thermal path end-to-end.",
+            "note": "Pattern recurrence from the charger's service log.",
+        },
+    ],
+    "QIS006": [
+        {
+            "category": "recurring_pattern", "label": "Recurring pattern",
+            "severity": "HIGH", "basis": "incident_history", "contributes_uplift": True,
+            "headline": "This pattern has been observed three times in the last three months",
+            "detail": "The same power-module failure has recurred three times in the last three months at this station.",
+            "recommended_action": "Address the common power-module root cause across the affected bays.",
+            "note": "Pattern recurrence from the station's incident log.",
+        },
+    ],
+    # Item 5: ineffective repair (a second vehicle besides EV-2W-1015 above)
+    "EV-2W-1032": [
+        {
+            "category": "ineffective_repair", "label": "Prior repair ineffective",
+            "severity": "MODERATE", "basis": "field_report", "contributes_uplift": True,
+            "headline": "Instrument cluster unit replaced three months ago, but the issue persists",
+            "detail": (
+                "Cluster/controller unit replaced ~3 months ago following motor-thermal warnings. The same "
+                "signature has returned - the replacement did not resolve the underlying fault."
+            ),
+            "recommended_action": "Inspect the motor/controller wiring and cooling path rather than re-replacing the unit.",
+            "note": "From the field service log.",
+        },
+    ],
+    "EV-2W-1044": [
+        {
+            "category": "ineffective_repair", "label": "Prior repair ineffective",
+            "severity": "MODERATE", "basis": "field_report", "contributes_uplift": True,
+            "headline": "Instrument cluster unit replaced three months ago, but the issue persists",
+            "detail": "Cluster unit replaced ~3 months ago; the fault signature has re-emerged.",
+            "recommended_action": "Escalate root-cause analysis beyond unit replacement.",
+            "note": "From the field service log.",
+        },
+    ],
+    # Item 6: field issue closed but persists (non-vehicle assets)
+    "BAT02050": [
+        {
+            "category": "ineffective_field_action", "label": "Field action ineffective",
+            "severity": "MODERATE", "basis": "field_report", "contributes_uplift": True,
+            "headline": "A field issue was closed three weeks ago, but the problem persists",
+            "detail": (
+                "A field ticket for cell-imbalance on this pack was closed ~3 weeks ago. Telemetry shows "
+                "the imbalance has re-emerged, so the closure was premature."
+            ),
+            "recommended_action": "Re-open the ticket; run a full balancing cycle and re-test before closing.",
+            "note": "Field ticket status cross-referenced with current telemetry.",
+        },
+    ],
+    "QIS009": [
+        {
+            "category": "ineffective_field_action", "label": "Field action ineffective",
+            "severity": "MODERATE", "basis": "field_report", "contributes_uplift": True,
+            "headline": "A field issue was closed three weeks ago, but the problem persists",
+            "detail": (
+                "A charger-fault ticket at this station was closed ~3 weeks ago. The same fault rate has "
+                "returned - the fix did not hold."
+            ),
+            "recommended_action": "Re-open and address the dominant recurring cause rather than the symptom.",
+            "note": "Field ticket status cross-referenced with current telemetry.",
+        },
+    ],
+}
+
+
+def curated_insights_for(asset_id: str) -> list[dict]:
+    """Scripted demo AI-Insight scenarios attached to a specific asset, or []."""
+    return CURATED_INSIGHTS.get(asset_id, [])
 
 
 def asset_incidents_for(asset_id: str) -> list[dict]:
