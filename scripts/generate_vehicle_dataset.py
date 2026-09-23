@@ -53,7 +53,7 @@ from backend.config import settings  # noqa: E402
 
 # Kept identical to scripts/generate_multi_station_dataset.py - see that
 # script's notes on why the window length and the ramp both matter.
-DATE_START = pd.Timestamp("2026-06-12 00:00:00")  # aligned to the QIS window (rolled to 2026-09-10 era)
+DATE_START = pd.Timestamp("2026-06-26 00:00:00")  # aligned to the QIS window (ends 2026-09-24, demo 2026-09-25)
 WINDOW_DAYS = 91
 DEGRADE_WINDOW_DAYS = 10
 

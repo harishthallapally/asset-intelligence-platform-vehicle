@@ -86,12 +86,12 @@ def battery_count_for_station(index: int) -> int:
 # and the row counts unchanged. Nothing in this script depends on hour-of-day
 # or weekday, so a whole-day shift moves timestamps only; the seed (42) and
 # every station profile are untouched, and the DEGRADE_WINDOW_DAYS ramp moves
-# with the window (now 2026-09-01..09-10).
+# with the window (now 2026-09-15..09-24).
 #
 # Keep this anchor at (demo date - 90 days) so the newest row reads as "today"
 # in a live demo - every engine derives its `as_of` from the data's own max
 # date, never the wall clock, so a stale anchor silently ages the whole story.
-DATE_START = pd.Timestamp("2026-06-12 00:00:00")
+DATE_START = pd.Timestamp("2026-06-26 00:00:00")
 
 # A profile's offsets are only meaningful if they show up as a DEVIATION
 # from that asset's own baseline - and compute_baselines() (ai/features/
