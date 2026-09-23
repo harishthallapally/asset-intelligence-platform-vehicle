@@ -169,6 +169,93 @@ STATION_INCIDENTS: dict[str, list[dict]] = {
     ],
 }
 
+# Incident history for NON-station assets (vehicles, batteries, chargers),
+# keyed by the same asset_id the scoring engines use. Same shape and same
+# recurrence engine as STATION_INCIDENTS - surfaced under each asset's own AI
+# Insight panel via ai/engines/recurrence_risk.py's build_incident_insights().
+# Only a handful of assets carry a history worth a pattern; the rest simply
+# have none, which the engine treats as "no recorded incidents".
+ASSET_INCIDENTS: dict[str, list[dict]] = {
+    # --- 2W EV vehicles ---
+    # Repeated battery-thermal shutdowns, one recurring cause - a rate story.
+    "EV-2W-1005": [
+        {"date": "2025-11-22", "season": "post_monsoon", "category": "battery_thermal",
+         "downtime_hours": 5.0, "root_cause": "Pack over-temperature shutdown - cell block B"},
+        {"date": "2026-01-28", "season": "winter", "category": "battery_thermal",
+         "downtime_hours": 6.5, "root_cause": "Pack over-temperature shutdown - cell block B"},
+        {"date": "2026-04-05", "season": "summer", "category": "battery_thermal",
+         "downtime_hours": 7.0, "root_cause": "Pack over-temperature shutdown - cell block B"},
+        {"date": "2026-06-18", "season": "monsoon", "category": "charging",
+         "downtime_hours": 4.5, "root_cause": "Slow charge acceptance after thermal event"},
+        {"date": "2026-08-24", "season": "monsoon", "category": "battery_thermal",
+         "downtime_hours": 8.0, "root_cause": "Pack over-temperature shutdown - cell block B"},
+    ],
+    # Monsoon connectivity dropouts across two years - a seasonal story.
+    "EV-2W-1015": [
+        {"date": "2025-07-14", "season": "monsoon", "category": "connectivity",
+         "downtime_hours": 3.5, "root_cause": "Telematics unit loses fix in heavy rain"},
+        {"date": "2025-08-22", "season": "monsoon", "category": "connectivity",
+         "downtime_hours": 4.0, "root_cause": "Telematics unit loses fix in heavy rain"},
+        {"date": "2026-07-09", "season": "monsoon", "category": "connectivity",
+         "downtime_hours": 5.0, "root_cause": "Telematics unit loses fix in heavy rain"},
+        {"date": "2026-08-19", "season": "monsoon", "category": "connectivity",
+         "downtime_hours": 4.5, "root_cause": "Water ingress into telematics enclosure"},
+    ],
+    # Motor/controller heat events - a rate story with a dominant cause.
+    "EV-2W-1032": [
+        {"date": "2025-12-11", "season": "winter", "category": "motor_thermal",
+         "downtime_hours": 6.0, "root_cause": "Controller thermal derating under load"},
+        {"date": "2026-02-27", "season": "winter", "category": "motor_thermal",
+         "downtime_hours": 7.5, "root_cause": "Controller thermal derating under load"},
+        {"date": "2026-05-30", "season": "summer", "category": "motor_thermal",
+         "downtime_hours": 9.0, "root_cause": "Controller thermal derating under load"},
+        {"date": "2026-08-12", "season": "monsoon", "category": "motor_thermal",
+         "downtime_hours": 8.5, "root_cause": "Motor bearing wear - vibration flagged"},
+    ],
+    # --- batteries ---
+    # Recurring cell imbalance / BMS faults on one pack - a rate story.
+    "BAT02050": [
+        {"date": "2025-12-02", "season": "winter", "category": "cell_imbalance",
+         "downtime_hours": 3.0, "root_cause": "Cell imbalance flagged by BMS - block 3"},
+        {"date": "2026-02-20", "season": "winter", "category": "bms_fault",
+         "downtime_hours": 4.0, "root_cause": "Cell imbalance flagged by BMS - block 3"},
+        {"date": "2026-05-08", "season": "summer", "category": "cell_imbalance",
+         "downtime_hours": 3.5, "root_cause": "Cell imbalance flagged by BMS - block 3"},
+        {"date": "2026-07-25", "season": "monsoon", "category": "bms_fault",
+         "downtime_hours": 5.0, "root_cause": "BMS comms error during balancing"},
+    ],
+    # --- chargers ---
+    # Cooling-fan failures on one charger unit - a rate story.
+    "QIS019-CHG06": [
+        {"date": "2025-11-30", "season": "post_monsoon", "category": "charger_fault",
+         "downtime_hours": 6.0, "root_cause": "Cooling fan failure"},
+        {"date": "2026-02-10", "season": "winter", "category": "charger_fault",
+         "downtime_hours": 7.0, "root_cause": "Cooling fan failure"},
+        {"date": "2026-04-22", "season": "summer", "category": "charger_fault",
+         "downtime_hours": 8.5, "root_cause": "Cooling fan failure"},
+        {"date": "2026-07-15", "season": "monsoon", "category": "charger_fault",
+         "downtime_hours": 7.5, "root_cause": "Thermal derating; fan replaced"},
+    ],
+    # Monsoon comms/water recurrence on a charger unit - a seasonal story.
+    "QIS018-CHG07": [
+        {"date": "2025-07-20", "season": "monsoon", "category": "connectivity",
+         "downtime_hours": 9.0, "root_cause": "Comms loss during heavy rainfall"},
+        {"date": "2025-09-01", "season": "monsoon", "category": "water_ingress",
+         "downtime_hours": 12.0, "root_cause": "Moisture in charger cabinet"},
+        {"date": "2026-07-11", "season": "monsoon", "category": "connectivity",
+         "downtime_hours": 10.0, "root_cause": "Comms loss during heavy rainfall"},
+        {"date": "2026-08-28", "season": "monsoon", "category": "water_ingress",
+         "downtime_hours": 11.5, "root_cause": "Moisture in charger cabinet"},
+    ],
+}
+
+
+def asset_incidents_for(asset_id: str) -> list[dict]:
+    """Incident history for any non-station asset (vehicle / battery / charger),
+    or [] if none is on record."""
+    return ASSET_INCIDENTS.get(asset_id, [])
+
+
 # IMD season windows (month, day) inclusive-start / inclusive-end. Monsoon is
 # the one that matters for this fleet; the rest are here so a season label in
 # STATION_INCIDENTS always resolves.

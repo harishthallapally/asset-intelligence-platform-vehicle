@@ -27,7 +27,8 @@ from ai.engines.battery_health import compute_battery_health_scores
 from ai.engines.field_actions import create_field_action, list_field_actions
 from ai.engines.scoring_utils import classify_health
 from ai.engines.maintenance_due import compute_maintenance_status
-from ai.engines.recurrence_risk import compute_recurrence_alerts
+from ai.engines.recurrence_risk import build_incident_insights, compute_recurrence_alerts
+from ai.reference_maintenance import asset_incidents_for
 from ai.engines.regional_connectivity import compute_regional_connectivity
 from ai.engines.seasonal_risk import compute_seasonal_alerts
 from ai.engines.station_insights import (
@@ -224,6 +225,19 @@ def _build_asset_warranty() -> pd.DataFrame:
 
 def _asset_warranty_frame() -> pd.DataFrame:
     return _memoize_derived("asset_warranty", ["asset_master"], _build_asset_warranty)
+
+
+def _asset_incident_insights(asset_id: str, subject: str) -> list[dict]:
+    """Incident-history AI Insights (frequent-failure rate + seasonal
+    recurrence) for a non-station asset, or [] if it has no history on record.
+    Judged against the fleet's latest data date, like the warranty status."""
+    incidents = asset_incidents_for(asset_id)
+    if not incidents:
+        return []
+    as_of = _asset_warranty_asof()
+    if as_of is None:
+        return []
+    return build_incident_insights(asset_id, incidents, as_of.date(), subject=subject)
 
 
 def _synth_manufacture_warranty(unit_id: str) -> tuple[str, int]:
@@ -953,6 +967,7 @@ def get_battery_detail(battery_id: str) -> dict | None:
         detail["business_impact"] = None
         detail["suggested_checks"] = []
 
+    detail["ai_insights"] = _asset_incident_insights(battery_id, "battery")
     return detail
 
 
@@ -2304,6 +2319,7 @@ def get_charger_detail(charger_uid: str) -> dict | None:
     # Unscored chargers are the never-reported six - say so explicitly rather
     # than returning a row of nulls the caller has to interpret.
     detail["scored"] = bool(not h.empty)
+    detail["ai_insights"] = _asset_incident_insights(charger_uid, "charger")
     detail["current_battery"] = get_charger_current_battery(charger_uid)
     return detail
 
@@ -2902,6 +2918,7 @@ def get_vehicle_detail(asset_id: str) -> dict | None:
 
     detail["warranty"] = get_asset_warranty(resolved)
     detail["battery_warranty"] = get_vehicle_battery_warranty(resolved)
+    detail["ai_insights"] = _asset_incident_insights(resolved, "vehicle")
     detail["latest_telemetry"] = _latest_vehicle_reading(resolved)
     detail["telemetry_profile"] = [
         "vehicle_status", "battery_soc", "battery_temperature", "motor_temperature",

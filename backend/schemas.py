@@ -120,6 +120,7 @@ class BatteryDetail(BatterySummary):
     business_impact: str | None = None
     suggested_checks: list[str] = []
     risk_note: str | None = None
+    ai_insights: list[AIInsight] = []
 
 
 class TelemetryPoint(BaseModel):
@@ -734,7 +735,7 @@ class ChargerScoreDetail(ChargerScoreSummary):
 # ---------------------------------------------------------------------------
 # Battery <-> station / dock / charger linkage
 # ---------------------------------------------------------------------------
-
+    ai_insights: list[AIInsight] = []
 
 class BatteryPlacement(BaseModel):
     station_id: str | None = None
@@ -920,6 +921,7 @@ class VehicleDetail(VehicleSummary):
     risk_note: str | None = None
     warranty: AssetWarranty | None = None
     battery_warranty: BatteryWarranty | None = None
+    ai_insights: list[AIInsight] = []
     latest_telemetry: VehicleTelemetrySnapshot | None = None
     telemetry_profile: list[str] = []
 

@@ -259,3 +259,85 @@ def compute_recurrence_alerts(
 
     out.sort(key=lambda r: (-rank[r["severity"]], r["station_id"]))
     return out
+
+
+# ---------------------------------------------------------------------------
+# Generic per-asset incident insights (any asset type, not just stations)
+# ---------------------------------------------------------------------------
+# compute_recurrence_alerts() above is station-wired (it iterates station_ids
+# and reads a station's location). The seasonal/rate PATTERN logic it uses is
+# already asset-agnostic, so this exposes the same two findings for a single
+# asset of any type - a vehicle, a battery, a charger - in the ai_insights
+# shape build_station_insights() emits, so every asset detail can render an
+# "AI Insight" panel the same way. `subject` only tunes the note wording.
+
+
+def build_incident_insights(asset_id: str, incidents: list[dict], as_of: date, subject: str = "asset") -> list[dict]:
+    """AI-Insight entries (seasonal recurrence + frequent-failure rate) from an
+    asset's own incident log. Empty when the asset has no history worth a
+    pattern (fewer than the seasonal/rate thresholds)."""
+    out: list[dict] = []
+    if not incidents:
+        return out
+
+    seasonal = _seasonal_pattern(asset_id, incidents, as_of)
+    if seasonal:
+        years = ", ".join(str(y) for y in seasonal["years"])
+        label = SEASON_LABELS[seasonal["season"]]
+        out.append(
+            {
+                "category": "seasonal_recurrence",
+                "label": "Seasonal recurrence",
+                "severity": seasonal["severity"],
+                "basis": "incident_history",
+                "contributes_uplift": bool(seasonal["inside_window"]),
+                "headline": (
+                    f"Failed during {label} in {years} "
+                    f"({seasonal['count']} incidents) - currently {seasonal['timing']}"
+                ),
+                "detail": (
+                    f"Recorded failures in {years} during {seasonal['season']}. "
+                    f"Current {seasonal['season']} window {seasonal['window_start']} to "
+                    f"{seasonal['window_end']}."
+                ),
+                "recommended_action": "Pre-position spares and verify readiness before the window closes.",
+                "note": (
+                    f"Recurrence pattern from the {subject}'s incident history, not live telemetry - "
+                    "the telemetry window cannot span seasons. Not a confirmed failure prediction."
+                ),
+            }
+        )
+
+    rate = _rate_pattern(incidents, as_of)
+    if rate:
+        tail = (
+            f"already {-rate['days_until_next_expected']}d past the mean interval"
+            if rate["past_mean_interval"]
+            else f"next expected around {rate['next_expected_date']}"
+        )
+        out.append(
+            {
+                "category": "frequent_failure",
+                "label": "Frequent failures",
+                "severity": rate["severity"],
+                "basis": "incident_history",
+                "contributes_uplift": True,
+                "headline": (
+                    f"{rate['incident_count']} incidents over {rate['observed_span_months']} months "
+                    f"of service history (mean gap {rate['mtbf_days']}d); "
+                    f"last was {rate['days_since_last_incident']}d ago, {tail}"
+                ),
+                "detail": (
+                    f"{rate['incident_count']} incidents over {rate['observed_span_months']} months "
+                    f"(mean gap {rate['mtbf_days']} days, {rate['total_downtime_hours']}h total downtime). "
+                    f"Dominant root cause: {rate['dominant_root_cause']} "
+                    f"({int(rate['dominant_root_cause_share'] * 100)}% of incidents)."
+                ),
+                "recommended_action": "Address the dominant root cause rather than the repeat symptom.",
+                "note": (
+                    f"Failure-rate projection from the {subject}'s incident history, not live telemetry. "
+                    "Mean-time-between-failures is an average, not a schedule. Not a confirmed failure prediction."
+                ),
+            }
+        )
+    return out
