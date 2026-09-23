@@ -261,18 +261,6 @@ CURATED_INSIGHTS: dict[str, list[dict]] = {
             "recommended_action": "Review the 2.2.0 rollout across the fleet before dispatching per-vehicle field work.",
             "note": "Cross-vehicle correlation by software version, not a single-vehicle telemetry finding.",
         },
-        # Item 5: ineffective repair
-        {
-            "category": "ineffective_repair", "label": "Prior repair ineffective",
-            "severity": "MODERATE", "basis": "field_report", "contributes_uplift": True,
-            "headline": "Instrument cluster unit replaced three months ago, but the issue persists",
-            "detail": (
-                "A cluster/telematics unit replacement was carried out ~3 months ago. The same "
-                "connectivity fault signature has returned, so the replacement did not address the root cause."
-            ),
-            "recommended_action": "Escalate beyond unit replacement - inspect harness/backhaul and the software path.",
-            "note": "From the field service log, cross-referenced with current telemetry.",
-        },
     ],
     # Item 3: abnormal behaviour after the latest software update (2.2.3)
     "EV-2W-1112": [
@@ -367,6 +355,22 @@ CURATED_INSIGHTS: dict[str, list[dict]] = {
             "detail": "Cluster unit replaced ~3 months ago; the fault signature has re-emerged.",
             "recommended_action": "Escalate root-cause analysis beyond unit replacement.",
             "note": "From the field service log.",
+        },
+    ],
+    # Item 5 (moved off EV-2W-1015): a fresh, non-repeated vehicle with a
+    # motor/powertrain fault whose earlier unit replacement did not hold.
+    "EV-2W-1095": [
+        {
+            "category": "ineffective_repair", "label": "Prior repair ineffective",
+            "severity": "MODERATE", "basis": "field_report", "contributes_uplift": True,
+            "headline": "Instrument cluster unit replaced three months ago, but the issue persists",
+            "detail": (
+                "A cluster/controller unit replacement was carried out ~3 months ago following "
+                "motor/powertrain thermal warnings. The same signature has returned, so the "
+                "replacement did not address the root cause."
+            ),
+            "recommended_action": "Inspect the motor/controller wiring and cooling path rather than re-replacing the unit.",
+            "note": "From the field service log, cross-referenced with current telemetry.",
         },
     ],
     # Item 6: field issue closed but persists (non-vehicle assets)
