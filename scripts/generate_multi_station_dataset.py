@@ -120,8 +120,19 @@ BATTERY_FIRMWARE_VERSION = "2.1.0"
 # a normal station can have a charger or two on the bad firmware, which is what
 # makes the version-risk rollup the thing that reveals the common cause.
 BAD_FIRMWARE_FRACTION = 0.12
-FW_TEMP_BOOST_C = 7.0
-FW_EFFICIENCY_PENALTY = 8.0
+FW_TEMP_BOOST_C = 9.0
+FW_EFFICIENCY_PENALTY = 22.0
+
+
+def _charger_fw_mode(station_id: str, dock_id: str) -> str:
+    """Which way a bad-firmware charger fails - thermal / efficiency / fault.
+    Spreads the (highest-risk) firmware cohort across all three charger issue
+    types so the charger list's first page is varied, not 10/10 thermal.
+    Deterministic, so the same charger keeps its mode across regenerations."""
+    import hashlib
+
+    h = int(hashlib.md5(f"FWMODE-{station_id}-{dock_id}".encode()).hexdigest()[:8], 16)
+    return ("thermal", "efficiency", "fault")[h % 3]
 
 
 def _charger_on_bad_firmware(station_id: str, dock_id: str) -> bool:
@@ -231,8 +242,8 @@ def build_profiles(station_ids: list[str]) -> dict[str, dict]:
                 "kind": "charging_critical",
                 "charging_duration_multiplier": 1.9,
                 "status_probs": {**DEFAULT_STATUS_PROBS, "FAULT": 0.22, "CHARGING": 0.52},
-                "temp_offset": 12.0,
-                "efficiency_offset": -18.0,
+                "temp_offset": 4.0,
+                "efficiency_offset": -30.0,
                 # Spill. hvac_HUMIDITY only, deliberately not hvac_temperature
                 # - temperature is the loud environment signal and would hand
                 # "environment" a competing +25.
@@ -248,10 +259,33 @@ def build_profiles(station_ids: list[str]) -> dict[str, dict]:
                 "swap_failure_rate": 0.5,
                 "throughput_multiplier": 0.3,
             }
-        elif i in (16, 17):
+        elif i == 16:
+            # Same critical station, but its chargers fail on CONVERSION
+            # EFFICIENCY, not heat - low temp_offset, deep efficiency_offset -
+            # so the charger list's first page shows "Conversion efficiency
+            # loss" alongside the thermal stations. temp_offset only drives
+            # charger_temperature (not any station dimension), so the station's
+            # own likely_issue is unaffected.
+            profiles[station_id] = {
+                "kind": "critical_efficiency",
+                "temp_offset": 3.0,
+                "efficiency_offset": -46.0,
+                "status_probs": {
+                    "CHARGING": 0.42, "IDLE": 0.20, "COMPLETED": 0.08, "FAULT": 0.27, "OFFLINE": 0.03,
+                },
+                "degraded_battery_fraction": 0.30,
+                "battery_efficiency_penalty": 30.0,
+                "bms_fault_rate": 0.12,
+                "swap_failure_rate": 0.10,
+                "hvac_temp_offset": 8.0,
+                "hvac_humidity_offset": 14.0,
+                "alert_rate_multiplier": 3.0,
+                "throughput_multiplier": 0.45,
+            }
+        elif i == 17:
             profiles[station_id] = {
                 "kind": "critical",
-                "temp_offset": 15.0,
+                "temp_offset": 9.0,
                 "efficiency_offset": -26.0,
                 "status_probs": {
                     "CHARGING": 0.42, "IDLE": 0.20, "COMPLETED": 0.08, "FAULT": 0.27, "OFFLINE": 0.03,
@@ -366,6 +400,15 @@ def generate_charger_and_battery(
     degraded_fraction = profile.get("degraded_battery_fraction", 0.0)
     n_degraded = int(round(degraded_fraction * len(battery_ids)))
     degraded_batteries = set(rng.choice(battery_ids, size=n_degraded, replace=False)) if n_degraded else set()
+    # Give each degraded battery a PRIMARY failure mode, so the fleet's
+    # likely-issue mix is varied instead of every degraded pack reading as the
+    # same issue (the top of the battery list was 10/10 "Cell voltage
+    # imbalance"). The mode's own dimension gets the full penalty below; the
+    # others get a mild bump, so the pack is realistically degraded but one
+    # issue clearly leads. Modes map 1:1 to ai/engines/battery_risk.py's
+    # categories: thermal / cell_imbalance / capacity / charging / operational.
+    _BATTERY_MODES = ("thermal", "cell_imbalance", "capacity", "charging", "operational")
+    battery_mode = {b: _BATTERY_MODES[i % len(_BATTERY_MODES)] for i, b in enumerate(sorted(degraded_batteries))}
     bms_fault_rate = profile.get("bms_fault_rate", 0.0)
     # Additional efficiency hit on top of the station-wide efficiency_offset,
     # applied only to a degraded battery's OWN charging sessions (wherever
@@ -403,6 +446,9 @@ def generate_charger_and_battery(
 
         battery_id = rng.choice(battery_ids, size=n_steps)
         is_degraded_batt = np.array([b in degraded_batteries for b in battery_id])
+        _bmode = np.array([battery_mode.get(b, "") for b in battery_id])
+        m_thermal, m_cell, m_capacity = _bmode == "thermal", _bmode == "cell_imbalance", _bmode == "capacity"
+        m_charging, m_operational = _bmode == "charging", _bmode == "operational"
 
         # --- charger_data ---
         input_voltage = clip(rng.normal(230.0, 2.5, n_steps), 220, 245)
@@ -424,9 +470,10 @@ def generate_charger_and_battery(
         efficiency = np.where(
             is_fault, clip(rng.normal(87.4 + row_efficiency_offset, 3.6, n_steps), 65, 94), efficiency
         )
+        _eff_pen = np.where(m_charging, battery_efficiency_penalty * 2.1, battery_efficiency_penalty * 0.2)
         efficiency = np.where(
             is_degraded_batt & is_active,
-            clip(efficiency - battery_efficiency_penalty * ramp, 40.0, 99.0),
+            clip(efficiency - _eff_pen * ramp, 40.0, 99.0),
             efficiency,
         )
 
@@ -461,17 +508,33 @@ def generate_charger_and_battery(
         # symptoms begin after it - so it shows against the charger's own clean
         # baseline instead of being absorbed into it.
         charger_firmware = FIRMWARE_VERSION
+        fw_comm_fault = np.zeros(n_steps, dtype=bool)
         if _charger_on_bad_firmware(station_id, dock_id):
             charger_firmware = FIRMWARE_BAD
+            fw_mode = _charger_fw_mode(station_id, dock_id)
+            # The mode's own dimension gets the full regression; the others a
+            # quarter, so the charger is realistically degraded but one issue
+            # leads its likely-issue attribution.
+            temp_boost = FW_TEMP_BOOST_C if fw_mode == "thermal" else FW_TEMP_BOOST_C * 0.25
+            eff_pen = FW_EFFICIENCY_PENALTY if fw_mode == "efficiency" else FW_EFFICIENCY_PENALTY * 0.25
             charger_temp = np.where(
-                is_active | is_fault, clip(charger_temp + FW_TEMP_BOOST_C * ramp, 25, 78), charger_temp
+                is_active | is_fault, clip(charger_temp + temp_boost * ramp, 25, 78), charger_temp
             )
             efficiency = np.where(
-                is_active | is_fault, clip(efficiency - FW_EFFICIENCY_PENALTY * ramp, 40.0, 99.0), efficiency
+                is_active | is_fault, clip(efficiency - eff_pen * ramp, 40.0, 99.0), efficiency
             )
+            if fw_mode == "fault":
+                # A comms/availability regression: the unit drops offline and
+                # throws communication faults - the charger availability
+                # dimension (offline_rate + fault_count), i.e. "Charger fault /
+                # connectivity risk".
+                fw_comm_fault = rng.random(n_steps) < 0.55 * ramp
+                is_offline = is_offline | fw_comm_fault
 
         comm_status = np.where(is_offline, "OFFLINE", "ONLINE")
-        fault_code = np.where(is_fault, "CHG_TEMP_HIGH", "")
+        fault_code = np.where(
+            is_fault, "CHG_TEMP_HIGH", np.where(fw_comm_fault, "COMM_TIMEOUT", "")
+        )
         session_id = [f"CS{int(ts.timestamp())}{dock_id}" for ts in timestamps]
 
         charger_chunks.append(
@@ -513,18 +576,19 @@ def generate_charger_and_battery(
         # a battery's own baseline is computed from ITS OWN earlier history,
         # so a constant offset applied from day 1 would just get absorbed
         # into that baseline and never show up as a deviation.
-        soh_drop = np.where(is_degraded_batt, ramp * rng.uniform(18.0, 30.0, n_steps), 0.0)
+        soh_drop = ramp * np.where(m_capacity, rng.uniform(12.0, 19.0, n_steps), 0.0)
         soh = clip(95.4 - soh_drop, 60.0, 99.3)
 
-        batt_temp_base = np.where(is_active, 32.8, 27.0) + np.where(
-            is_degraded_batt, ramp * rng.uniform(12.0, 20.0, n_steps), 0.0
+        batt_temp_base = np.where(is_active, 32.8, 27.0) + ramp * np.where(
+            m_thermal, rng.uniform(25.0, 34.0, n_steps),
+            np.where(is_degraded_batt, rng.uniform(7.0, 11.0, n_steps), 0.0),
         )
         batt_temp_avg = clip(rng.normal(batt_temp_base, 1.5), 20, 65)
         batt_temp_min = clip(batt_temp_avg - rng.uniform(1.5, 3.5, n_steps), 15, 60)
         batt_temp_max = clip(batt_temp_avg + rng.uniform(1.5, 3.5, n_steps), 22, 70)
 
         cell_delta = clip(
-            rng.normal(0.05, 0.012, n_steps) + np.where(is_degraded_batt, ramp * rng.uniform(0.18, 0.32, n_steps), 0.0),
+            rng.normal(0.05, 0.012, n_steps) + ramp * np.where(m_cell, rng.uniform(0.14, 0.22, n_steps), 0.0),
             0.01,
             0.5,
         )
@@ -538,7 +602,8 @@ def generate_charger_and_battery(
         total_charged = (row_order * 0.05 + rng.uniform(0, 0.3, n_steps)).round(2)
         total_discharged = (row_order * 0.045 + rng.uniform(0, 0.3, n_steps)).round(2)
 
-        has_bms_fault = is_degraded_batt & (rng.random(n_steps) < bms_fault_rate * ramp)
+        _bms_rate = np.where(m_operational, bms_fault_rate * 8.0, bms_fault_rate * 0.2)
+        has_bms_fault = is_degraded_batt & (rng.random(n_steps) < _bms_rate * ramp)
         bms_status = np.where(has_bms_fault, "FAULT", "NORMAL")
         bms_fault_code = np.where(has_bms_fault, rng.choice(BMS_FAULT_CODES, size=n_steps), "")
 

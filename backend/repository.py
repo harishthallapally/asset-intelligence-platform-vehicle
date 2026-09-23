@@ -12,6 +12,7 @@ demo reset starts rewriting these files under a running server.
 
 from __future__ import annotations
 
+import hashlib
 import math
 import re
 from collections import Counter
@@ -223,6 +224,49 @@ def _build_asset_warranty() -> pd.DataFrame:
 
 def _asset_warranty_frame() -> pd.DataFrame:
     return _memoize_derived("asset_warranty", ["asset_master"], _build_asset_warranty)
+
+
+def _synth_manufacture_warranty(unit_id: str) -> tuple[str, int]:
+    """Deterministic (manufacture_date ISO, warranty_months) for a physical
+    unit not carried in asset_master - a battery or a charger. Same spirit as
+    ai/ingestion/pipeline.py's _synthesize_lifecycle for QIS docks: reproducible
+    (hashlib, not the salted built-in hash), clearly demo data, spread across
+    ~2 years so the fleet shows a realistic age range."""
+    seed = int(hashlib.md5(unit_id.encode()).hexdigest()[:8], 16)
+    manufacture = pd.Timestamp("2023-01-01") + pd.Timedelta(days=seed % 730)
+    return str(manufacture.date()), [24, 36, 36, 60][seed % 4]
+
+
+def _unit_registry_frame(ids: pd.Series, firmware: pd.Series) -> pd.DataFrame:
+    """manufacture_date / warranty_months / warranty_status / firmware_version
+    per physical unit id (battery_id or charger_uid), for §1-§3's registry
+    fields on the battery and charger views. warranty is time-based (whole-unit
+    equipment warranty), judged against the fleet's latest data date."""
+    cols = ["manufacture_date", "warranty_months", "warranty_end", "warranty_status", "firmware_version"]
+    ids = pd.Series(pd.unique(ids.dropna()))
+    if ids.empty:
+        return pd.DataFrame(columns=["id", *cols]).set_index("id")
+    as_of = _asset_warranty_asof()
+    rows = []
+    for uid in ids:
+        manu, months = _synth_manufacture_warranty(str(uid))
+        start = pd.Timestamp(manu) + pd.Timedelta(days=30)
+        end = start + pd.Timedelta(days=months * 30.44)
+        days_left = (end - as_of).days if as_of is not None else None
+        if days_left is None:
+            status = None
+        elif days_left <= 0:
+            status = "EXPIRED"
+        elif days_left <= WARRANTY_EXPIRING_SOON_DAYS:
+            status = "EXPIRING_SOON"
+        else:
+            status = "IN_WARRANTY"
+        rows.append({
+            "id": uid, "manufacture_date": manu, "warranty_months": months,
+            "warranty_end": str(end.date()), "warranty_status": status,
+            "firmware_version": firmware.get(uid),
+        })
+    return pd.DataFrame(rows).set_index("id")
 
 
 def get_asset_warranty(asset_id: str) -> dict | None:
@@ -791,6 +835,10 @@ def get_copilot_context(question: str, asset_ids: list[str] | None) -> dict:
 
 BATTERY_SUMMARY_COLUMNS = [
     "battery_id",
+    "firmware_version",
+    "manufacture_date",
+    "warranty_months",
+    "warranty_status",
     "health_score",
     "health_classification",
     "anomaly_score",
@@ -830,6 +878,20 @@ def get_battery_overview() -> pd.DataFrame:
             on="battery_id",
             how="left",
         )
+
+    # §1-§3 registry fields. Battery firmware is real (battery_data), the rest
+    # synthesized deterministically per battery_id.
+    bd = _safe_load("battery_data")
+    fw = (
+        bd.groupby("battery_id")["battery_firmware_version"].agg(
+            lambda x: x.mode().iloc[0] if not x.mode().empty else None
+        )
+        if not bd.empty and "battery_firmware_version" in bd.columns
+        else pd.Series(dtype=object)
+    )
+    reg = _unit_registry_frame(df["battery_id"], fw)
+    if not reg.empty:
+        df = df.merge(reg, left_on="battery_id", right_index=True, how="left")
 
     return df
 
@@ -2091,6 +2153,10 @@ CHARGER_SCORE_COLUMNS = [
     "station_id",
     "dock_id",
     "location",
+    "firmware_version",
+    "manufacture_date",
+    "warranty_months",
+    "warranty_status",
     "online",
     "faulty",
     "health_score",
@@ -2172,6 +2238,12 @@ def get_charger_scores_overview() -> pd.DataFrame:
             how="left",
         )
 
+
+    # §1-§3 registry fields. Charger firmware is real (charger_data, varies by
+    # OTA cohort); manufacture/warranty synthesized per charger_uid.
+    reg = _unit_registry_frame(df["charger_uid"], _charger_firmware_by_uid())
+    if not reg.empty:
+        df = df.merge(reg, left_on="charger_uid", right_index=True, how="left")
     return df
 
 

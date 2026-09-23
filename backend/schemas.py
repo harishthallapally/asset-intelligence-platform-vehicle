@@ -89,6 +89,10 @@ class BatterySummary(BaseModel):
     currently plugged into. See ai/features/battery_engineering.py."""
 
     battery_id: str
+    firmware_version: str | None = None
+    manufacture_date: str | None = None
+    warranty_months: float | None = None
+    warranty_status: str | None = None  # IN_WARRANTY | EXPIRING_SOON | EXPIRED
     health_score: float | None = None
     health_classification: str | None = None
     anomaly_score: float | None = None
@@ -695,6 +699,10 @@ class ChargerScoreSummary(BaseModel):
     station_id: str | None = None
     dock_id: str | None = None
     location: str | None = None  # "City, State" - see ai/reference.py
+    firmware_version: str | None = None
+    manufacture_date: str | None = None
+    warranty_months: float | None = None
+    warranty_status: str | None = None  # IN_WARRANTY | EXPIRING_SOON | EXPIRED
     online: bool = False
     faulty: bool = False
     health_score: float | None = None

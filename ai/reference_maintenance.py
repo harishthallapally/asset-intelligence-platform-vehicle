@@ -108,6 +108,55 @@ STATION_INCIDENTS: dict[str, list[dict]] = {
         {"date": "2026-07-20", "season": "monsoon", "category": "charger_fault",
          "downtime_hours": 13.0, "root_cause": "Power module failure - charger CHG04"},
     ],
+    # Delhi - winter cold-snap recurrence. Charge-acceptance faults in BOTH
+    # previous winters; as_of sits before the next winter window, so this
+    # surfaces as "similar behaviour observed earlier, season approaching".
+    "QIS003": [
+        {"date": "2024-12-18", "season": "winter", "category": "charger_fault",
+         "downtime_hours": 7.5, "root_cause": "Charge-acceptance fault in cold ambient - charger CHG05"},
+        {"date": "2025-01-22", "season": "winter", "category": "charger_fault",
+         "downtime_hours": 9.0, "root_cause": "Charge-acceptance fault in cold ambient - charger CHG05"},
+        {"date": "2025-12-30", "season": "winter", "category": "charger_fault",
+         "downtime_hours": 8.5, "root_cause": "Charge-acceptance fault in cold ambient - charger CHG11"},
+        {"date": "2026-01-14", "season": "winter", "category": "battery_thermal",
+         "downtime_hours": 6.5, "root_cause": "Slow charge acceptance, low pack temperature"},
+    ],
+    # Chennai - a steady, regular failure RATE with no seasonal tie: a charger
+    # fault roughly every two months. The "recurring cause" story.
+    "QIS009": [
+        {"date": "2025-11-10", "season": "post_monsoon", "category": "charger_fault",
+         "downtime_hours": 6.0, "root_cause": "Cooling fan failure - charger CHG03"},
+        {"date": "2026-01-15", "season": "winter", "category": "charger_fault",
+         "downtime_hours": 7.5, "root_cause": "Cooling fan failure - charger CHG07"},
+        {"date": "2026-03-20", "season": "summer", "category": "charger_fault",
+         "downtime_hours": 8.0, "root_cause": "Cooling fan failure - charger CHG03"},
+        {"date": "2026-05-25", "season": "summer", "category": "charger_fault",
+         "downtime_hours": 9.5, "root_cause": "Thermal derating under high ambient - charger CHG12"},
+        {"date": "2026-07-30", "season": "monsoon", "category": "charger_fault",
+         "downtime_hours": 8.5, "root_cause": "Cooling fan failure - charger CHG03"},
+    ],
+    # Kolkata - monsoon water-ingress / connectivity recurrence across two years.
+    "QIS013": [
+        {"date": "2024-07-15", "season": "monsoon", "category": "water_ingress",
+         "downtime_hours": 22.0, "root_cause": "Cabinet water ingress during heavy rainfall"},
+        {"date": "2024-08-20", "season": "monsoon", "category": "connectivity",
+         "downtime_hours": 15.5, "root_cause": "Backhaul loss during storm"},
+        {"date": "2025-07-10", "season": "monsoon", "category": "water_ingress",
+         "downtime_hours": 27.0, "root_cause": "Cabinet water ingress; door seal replaced"},
+        {"date": "2025-08-25", "season": "monsoon", "category": "connectivity",
+         "downtime_hours": 18.0, "root_cause": "Backhaul loss during storm"},
+    ],
+    # Jaipur - regular swap-mechanism failure rate, one dominant cause.
+    "QIS020": [
+        {"date": "2025-12-05", "season": "winter", "category": "swap_mechanism",
+         "downtime_hours": 5.5, "root_cause": "Swap actuator wear - dock D03"},
+        {"date": "2026-02-28", "season": "winter", "category": "swap_mechanism",
+         "downtime_hours": 6.0, "root_cause": "Swap actuator wear - dock D03"},
+        {"date": "2026-05-15", "season": "summer", "category": "swap_mechanism",
+         "downtime_hours": 7.0, "root_cause": "Swap actuator wear - dock D09"},
+        {"date": "2026-08-01", "season": "monsoon", "category": "swap_mechanism",
+         "downtime_hours": 6.5, "root_cause": "Swap actuator wear - dock D03"},
+    ],
     # A couple of low-count histories so the engines are exercised against
     # stations that must NOT trigger - one incident is not a pattern.
     "QIS018": [
