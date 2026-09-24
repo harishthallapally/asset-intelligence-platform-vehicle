@@ -18,12 +18,18 @@ BATTERY_ANOMALY_CHECKS = [
     ("bms_fault_count", "high_bad", "BMS fault events increasing"),
 ]
 
+# Thresholds recalibrated against the healthy fleet's own slope spread (the
+# daily features carry realistic per-reading variance, so a near-zero
+# threshold trips on noise). Each sits clear of the healthy p97/p03 so an
+# ordinary battery does not fire, while a genuinely degrading one - whose
+# ramped decline is far larger - still does. Measured healthy p97/p03 in
+# comments.
 TREND_SIGNALS = [
-    ("battery_temperature_mean_slope", 0.05, "Temperature trend rising"),
-    ("cell_voltage_delta_mean_slope", 0.001, "Cell imbalance trend rising"),
-    ("soh_mean_slope", -0.05, "State of health trend declining"),
-    ("efficiency_mean_slope", -0.5, "Efficiency trend declining"),
-    ("output_current_std_slope", 0.1, "Current instability trend rising"),
+    ("battery_temperature_mean_slope", 1.2, "Temperature trend rising"),      # healthy p97 0.74
+    ("cell_voltage_delta_mean_slope", 0.015, "Cell imbalance trend rising"),  # healthy p97 0.009
+    ("soh_mean_slope", -1.0, "State of health trend declining"),             # healthy p03 -0.57
+    ("efficiency_mean_slope", -9.0, "Efficiency trend declining"),           # healthy p03 -6.8
+    ("output_current_std_slope", 1.3, "Current instability trend rising"),    # healthy p97 0.86
 ]
 
 
