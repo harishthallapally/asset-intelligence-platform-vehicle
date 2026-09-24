@@ -228,8 +228,8 @@ def build_station_insights(
         else:
             detail = (
                 f"{rec['incident_count']} incidents recorded in the service log over "
-                f"{rec.get('observed_span_months', 0)} months (mean gap {rec['mtbf_days']} days, "
-                f"{rec['total_downtime_hours']}h total downtime). "
+                f"{rec.get('observed_span_months', 0)} months "
+                f"({rec['total_downtime_hours']}h total downtime). "
                 f"Dominant root cause: {rec['dominant_root_cause']} "
                 f"({int(rec['dominant_root_cause_share'] * 100)}% of incidents)."
             )

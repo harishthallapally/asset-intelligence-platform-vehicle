@@ -241,7 +241,7 @@ def compute_recurrence_alerts(
                     # 367 days by arithmetic and cannot be restated as 90.
                     "headline": (
                         f"{rate['incident_count']} incidents over {rate['observed_span_months']} months "
-                        f"of service history (mean gap {rate['mtbf_days']}d); "
+                        f"of service history; "
                         f"last was {rate['days_since_last_incident']}d ago, "
                         + (
                             f"already {-rate['days_until_next_expected']}d past the mean interval"
@@ -324,12 +324,12 @@ def build_incident_insights(asset_id: str, incidents: list[dict], as_of: date, s
                 "contributes_uplift": True,
                 "headline": (
                     f"{rate['incident_count']} incidents over {rate['observed_span_months']} months "
-                    f"of service history (mean gap {rate['mtbf_days']}d); "
+                    f"of service history; "
                     f"last was {rate['days_since_last_incident']}d ago, {tail}"
                 ),
                 "detail": (
                     f"{rate['incident_count']} incidents over {rate['observed_span_months']} months "
-                    f"(mean gap {rate['mtbf_days']} days, {rate['total_downtime_hours']}h total downtime). "
+                    f"({rate['total_downtime_hours']}h total downtime). "
                     f"Dominant root cause: {rate['dominant_root_cause']} "
                     f"({int(rate['dominant_root_cause_share'] * 100)}% of incidents)."
                 ),
