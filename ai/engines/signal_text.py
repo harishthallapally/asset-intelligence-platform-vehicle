@@ -87,11 +87,23 @@ def _fmt(value: float, unit: str, decimals: int, is_fraction: bool) -> str:
     return f"{v:.{decimals}f}{unit}"
 
 
-# Metrics whose LABEL talks about the inverse of the stored value (offline_rate
-# is labelled as "connectivity"). Rendered as the complement percentage so the
-# sentence matches the subject: a rising offline_rate reads as connectivity
-# DROPPING, not rising.
-_COMPLEMENT_PCT = {"offline_rate"}
+# offline_rate is stored as a 0-1 fraction, but it is LABELLED two different
+# ways across the engines. The charger engine frames it as "Charger
+# connectivity" - the inverse of the stored value - so there it must render as
+# the complement (a rising offline_rate reads as connectivity DROPPING). The
+# vehicle engine frames it directly as "Offline periods", where the raw rate is
+# what the reader wants (offline periods rising from 0% to 25%). So the
+# complement is chosen by the LABEL's wording, not by the metric alone -
+# complementing an "offline periods" label would make it contradict its own
+# direction.
+_COMPLEMENT_METRICS = {"offline_rate"}
+_COMPLEMENT_SUBJECT_WORDS = ("connectivity", "uptime", "online")
+
+
+def _wants_complement(metric: str, subject: str) -> bool:
+    return metric in _COMPLEMENT_METRICS and any(
+        w in subject.lower() for w in _COMPLEMENT_SUBJECT_WORDS
+    )
 
 
 def describe_signal(label: str, metric: str, current: float, baseline_mean: float) -> str:
@@ -105,7 +117,7 @@ def describe_signal(label: str, metric: str, current: float, baseline_mean: floa
     except (TypeError, ValueError):
         return label
     subject = _strip_trailing_verb(label)
-    if metric in _COMPLEMENT_PCT:
+    if _wants_complement(metric, subject):
         cur_pct, base_pct = (1.0 - cur) * 100.0, (1.0 - base) * 100.0
         verb = "increased" if cur_pct >= base_pct else "decreased"
         return f"{subject} {verb} from {base_pct:.0f}% to {cur_pct:.0f}%"
