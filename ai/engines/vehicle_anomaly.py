@@ -14,6 +14,7 @@ import pandas as pd
 
 from ai.engines.anomaly import _anomaly_component
 from ai.engines.scoring_utils import classify_anomaly_severity, clamp, z_score
+from ai.engines.signal_text import describe_signal
 
 VEHICLE_ANOMALY_CHECKS = [
     # §7 EV-01 battery thermal
@@ -100,7 +101,9 @@ def compute_vehicle_anomaly_scores(
             components.append(component)
 
             if component >= z_threshold:
-                detected_signals.append(label)
+                detected_signals.append(
+                    describe_signal(label, metric, float(current), float(baseline_row[mean_key]))
+                )
                 point_fired_metrics.add(metric)
 
         for slope_col, threshold, label in TREND_SIGNALS:

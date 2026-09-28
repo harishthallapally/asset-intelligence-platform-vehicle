@@ -8,6 +8,7 @@ import pandas as pd
 
 from ai.engines.anomaly import _anomaly_component
 from ai.engines.scoring_utils import classify_anomaly_severity, clamp, z_score
+from ai.engines.signal_text import describe_signal
 
 STATION_ANOMALY_CHECKS = [
     ("swap_count", "low_bad", "Station throughput declining"),
@@ -59,7 +60,9 @@ def compute_station_anomaly_scores(
             components.append(component)
 
             if component >= z_threshold:
-                detected_signals.append(label)
+                detected_signals.append(
+                    describe_signal(label, metric, float(current), float(baseline_row[mean_key]))
+                )
 
         for slope_col, threshold, label in TREND_SIGNALS:
             slope = row.get(slope_col)

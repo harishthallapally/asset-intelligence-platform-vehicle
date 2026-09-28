@@ -20,6 +20,7 @@ from ai.engines.risk import (
     count_detected_signals,
 )
 from ai.engines.scoring_utils import classify_risk, clamp
+from ai.engines.signal_text import signal_subject
 
 # Maps each battery failure category to the battery_health dimensions that
 # best evidence it (weights mirror ai/engines/risk.py's CATEGORY_DIMENSION_WEIGHTS
@@ -70,9 +71,9 @@ def compute_likely_issue(health_row: pd.Series, detected_signals: str = "") -> d
         for category, weights in CATEGORY_DIMENSION_WEIGHTS.items()
     }
 
-    signals = {s.strip() for s in (detected_signals or "").split(";")}
+    signal_subjects = {signal_subject(s) for s in (detected_signals or "").split(";")}
     for label, category in UNAMBIGUOUS_SIGNAL_CATEGORY.items():
-        if label in signals:
+        if signal_subject(label) in signal_subjects:
             category_scores[category] += UNAMBIGUOUS_SIGNAL_BOOST
 
     total = sum(category_scores.values())

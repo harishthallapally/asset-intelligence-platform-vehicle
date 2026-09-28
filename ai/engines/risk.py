@@ -19,6 +19,7 @@ from __future__ import annotations
 import pandas as pd
 
 from ai.engines.scoring_utils import clamp, classify_risk
+from ai.engines.signal_text import signal_subject
 
 # risk_score = RISK_WEIGHTS.anomaly * anomaly_score + RISK_WEIGHTS.health_deficit * (100 - health_score)
 # anomaly_score already folds in both current-state deviation AND recent
@@ -65,7 +66,7 @@ CATEGORY_DIMENSION_WEIGHTS: dict[str, dict[str, float]] = {
 CATEGORY_LABELS = {
     "cooling": "Cooling subsystem degradation",
     "charging": "Charging subsystem degradation",
-    "connectivity": "Connectivity degradation",
+    "connectivity": "Connectivity degrading",
     "station_performance": "Station performance degradation",
 }
 
@@ -84,7 +85,7 @@ MIN_CATEGORY_DEFICIT = 5.0
 UNAMBIGUOUS_SIGNAL_CATEGORY = {
     "Temperature increasing": "cooling",
     "Charging efficiency decreasing": "charging",
-    "Connectivity degradation": "connectivity",
+    "Connectivity degrading": "connectivity",
     "Swap success declining": "station_performance",
 }
 UNAMBIGUOUS_SIGNAL_BOOST = 25.0
@@ -168,9 +169,9 @@ def compute_likely_issue(health_row: pd.Series, detected_signals: str = "") -> d
         for category, weights in CATEGORY_DIMENSION_WEIGHTS.items()
     }
 
-    signals = {s.strip() for s in (detected_signals or "").split(";")}
+    signal_subjects = {signal_subject(s) for s in (detected_signals or "").split(";")}
     for label, category in UNAMBIGUOUS_SIGNAL_CATEGORY.items():
-        if label in signals:
+        if signal_subject(label) in signal_subjects:
             category_scores[category] += UNAMBIGUOUS_SIGNAL_BOOST
 
     total = sum(category_scores.values())

@@ -830,6 +830,7 @@ class VehicleSummary(BaseModel):
     home_station_id: str | None = None
     firmware_version: str | None = None
     manufacture_date: str | None = None
+    delivery_date: str | None = None
     warranty_months: float | None = None
     warranty_status: str | None = None
     status: str | None = None

@@ -7,6 +7,7 @@ import pandas as pd
 
 from ai.engines.anomaly import _anomaly_component
 from ai.engines.scoring_utils import classify_anomaly_severity, clamp, z_score
+from ai.engines.signal_text import describe_signal
 
 BATTERY_ANOMALY_CHECKS = [
     ("battery_temperature_mean", "high_bad", "Battery temperature increasing"),
@@ -63,7 +64,9 @@ def compute_battery_anomaly_scores(
             components.append(component)
 
             if component >= z_threshold:
-                detected_signals.append(label)
+                detected_signals.append(
+                    describe_signal(label, metric, float(current), float(baseline_row[mean_key]))
+                )
 
         for slope_col, threshold, label in TREND_SIGNALS:
             slope = row.get(slope_col)

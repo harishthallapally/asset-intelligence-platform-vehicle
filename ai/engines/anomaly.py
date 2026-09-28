@@ -5,6 +5,7 @@ from dataclasses import dataclass
 import pandas as pd
 
 from ai.engines.scoring_utils import classify_anomaly_severity, clamp, z_score
+from ai.engines.signal_text import describe_signal
 
 # Multi-variate checks for anomaly detection — deviation from baseline matters together
 ANOMALY_CHECKS = [
@@ -12,7 +13,7 @@ ANOMALY_CHECKS = [
     ("charging_duration_mean", "high_bad", "Charging duration increasing"),
     ("output_current_std", "either", "Current variability increasing"),
     ("efficiency_mean", "low_bad", "Charging efficiency decreasing"),
-    ("offline_rate", "high_bad", "Connectivity degradation"),
+    ("offline_rate", "high_bad", "Connectivity degrading"),
     ("alert_count", "high_bad", "Alert frequency increasing"),
     ("swap_success_rate", "low_bad", "Swap success declining"),
     ("fault_count", "high_bad", "Fault events increasing"),
@@ -72,7 +73,9 @@ def compute_anomaly_scores(
             components.append(component)
 
             if component >= z_threshold:
-                detected_signals.append(label)
+                detected_signals.append(
+                    describe_signal(label, metric, float(current), float(baseline_row[mean_key]))
+                )
 
         # Trend-based signals (recent 7-day slope)
         for slope_col, threshold, label in TREND_SIGNALS:

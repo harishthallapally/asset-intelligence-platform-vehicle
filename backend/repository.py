@@ -2585,6 +2585,7 @@ VEHICLE_SUMMARY_COLUMNS = [
     "longitude",
     "home_station_id",
     "manufacture_date",
+    "delivery_date",
     "warranty_months",
     "warranty_status",
     "status",
@@ -2635,6 +2636,15 @@ def _vehicle_registry() -> pd.DataFrame:
         df["firmware_version"] = df.apply(
             lambda r: VEHICLE_FIRMWARE_OVERRIDE.get(r["asset_id"], r["firmware_version"]), axis=1
         )
+    # Delivery date: when the vehicle was handed over to the operator - a few
+    # days before it was commissioned into service. Synthesized deterministically
+    # per vehicle (3-17 days before commissioning), so manufacture -> delivery ->
+    # commissioning stay in a sensible order.
+    if "commissioning_date" in df.columns:
+        comm = pd.to_datetime(df["commissioning_date"], errors="coerce")
+        offset = df["asset_id"].map(lambda a: 3 + _stable_seed(str(a)) % 15)
+        delivery = comm - pd.to_timedelta(offset, unit="D")
+        df["delivery_date"] = delivery.dt.date.astype(str).where(delivery.notna())
     return df
 
 
