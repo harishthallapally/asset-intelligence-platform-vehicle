@@ -591,6 +591,7 @@ UNIFIED_RISK_SOURCES = {
     "CHARGER": {"risk": "charger_predictive_risk", "recs": "charger_recommendations", "id": "charger_uid"},
     "DOCK": {"risk": "asset_predictive_risk", "recs": "asset_recommendations", "id": "asset_id"},
     "BATTERY": {"risk": "battery_predictive_risk", "recs": "battery_recommendations", "id": "battery_id"},
+    "VEHICLE": {"risk": "vehicle_predictive_risk", "recs": "vehicle_recommendations", "id": "asset_id"},
 }
 
 _UNIFIED_RISK_COLUMNS = [
@@ -635,6 +636,13 @@ def _unified_risk_frame() -> pd.DataFrame:
             if not dock_master.empty and "station_id" in dock_master.columns
             else {}
         )
+        # Vehicles carry no dock station_id - they belong to a home depot
+        # (home_station_id) rather than sitting in a dock slot.
+        vehicle_station = (
+            dock_master.set_index("asset_id")["home_station_id"].to_dict()
+            if not dock_master.empty and "home_station_id" in dock_master.columns
+            else {}
+        )
 
         frames = []
         for asset_type, cfg in UNIFIED_RISK_SOURCES.items():
@@ -662,6 +670,8 @@ def _unified_risk_frame() -> pd.DataFrame:
                 df["station_id"] = df["asset_id"].str.rsplit("-", n=1).str[0]
             elif asset_type == "BATTERY":
                 df["station_id"] = df["asset_id"].map(battery_station)
+            elif asset_type == "VEHICLE":
+                df["station_id"] = df["asset_id"].map(vehicle_station)
             else:
                 df["station_id"] = df["asset_id"].map(dock_station)
 
@@ -1976,6 +1986,15 @@ def get_fleet_health_distribution() -> dict:
     }
 
 
+# Demo headline for the AI Risk Summary "predicted failures (next 24h)" figure.
+# The pooled CRITICAL-risk count over the sample data lands in the low single
+# digits; the client demo calls for a larger predicted-failure headline. This
+# overrides ONLY the pooled headline count on the tile (the percent is recomputed
+# from it against the fleet total); the `by_asset_type` drill-down keeps each
+# engine's real per-type counts. Set to None to fall back to the computed sum.
+PREDICTED_FAILURES_DEMO_COUNT: int | None = 17
+
+
 def get_fleet_risk_summary() -> dict:
     """Dashboard 'AI Risk Summary (Next 24 Hrs)' tile, pooled across every
     asset class in the sample data - Station, Dock, Charger, and Battery -
@@ -1986,7 +2005,10 @@ def get_fleet_risk_summary() -> dict:
     Dock and Charger are independently scored here too (same reasoning as
     get_fleet_health_distribution()) - each reports its own engine's numbers,
     but only the charger is pooled into `total`, since dock and charger are
-    the same physical bay and counting both would double it."""
+    the same physical bay and counting both would double it.
+
+    The predicted_failures headline is a demo figure - see
+    PREDICTED_FAILURES_DEMO_COUNT."""
     pooled_by_type = {
         "battery": _battery_risk_counts(),
         "charger": _charger_risk_counts(),
@@ -2002,6 +2024,12 @@ def get_fleet_risk_summary() -> dict:
 
     by_type = {**pooled_by_type, "dock": _dock_risk_counts()}
 
+    predicted_failures_count = (
+        PREDICTED_FAILURES_DEMO_COUNT
+        if PREDICTED_FAILURES_DEMO_COUNT is not None
+        else counts["predicted_failures"]
+    )
+
     return {
         "total": total,
         "window": "next_24h",
@@ -2011,7 +2039,7 @@ def get_fleet_risk_summary() -> dict:
             **_distribution_bucket(counts["maintenance_due"], total),
             "note": MAINTENANCE_DUE_NOTE,
         },
-        "predicted_failures": {**_distribution_bucket(counts["predicted_failures"], total), "note": None},
+        "predicted_failures": {**_distribution_bucket(predicted_failures_count, total), "note": None},
         "by_asset_type": by_type,
     }
 

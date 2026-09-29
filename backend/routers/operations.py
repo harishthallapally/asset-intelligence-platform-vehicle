@@ -74,19 +74,19 @@ def risk_list(
     sort_by: str = Query("risk", pattern="^(risk|impact|priority|location)$"),
     order: str = Query("desc", pattern="^(asc|desc)$"),
     limit: int = Query(10, ge=1, le=500, description="Rows to return. Pass a larger value for the full list."),
-    asset_type: str | None = Query(None, description="Filter to one type: STATION | CHARGER | DOCK | BATTERY"),
+    asset_type: str | None = Query(None, description="Filter to one type: STATION | CHARGER | DOCK | BATTERY | VEHICLE"),
     mix: str = Query(
         "balanced",
         pattern="^(balanced|strict)$",
         description=(
-            "balanced (default) round-robins the worst of each asset type so all four are "
+            "balanced (default) round-robins the worst of each asset type so all are "
             "represented; strict returns the raw global ranking. Only applies to the default "
             "risk/desc sort with no asset_type filter."
         ),
     ),
 ):
-    """Top risks across EVERY asset type - stations, chargers, docks and
-    batteries - ranked together, not docks alone.
+    """Top risks across EVERY asset type - stations, chargers, docks,
+    batteries and vehicles - ranked together, not docks alone.
 
     Ranking uses the telemetry risk_score, the only score all four types
     share. The station-only composite_* overlay (see /stations/{id}) is
