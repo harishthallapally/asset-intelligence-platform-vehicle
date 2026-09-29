@@ -1986,13 +1986,21 @@ def get_fleet_health_distribution() -> dict:
     }
 
 
-# Demo headline for the AI Risk Summary "predicted failures (next 24h)" figure.
+# Demo figures for the AI Risk Summary "predicted failures (next 24h)" tile.
 # The pooled CRITICAL-risk count over the sample data lands in the low single
-# digits; the client demo calls for a larger predicted-failure headline. This
-# overrides ONLY the pooled headline count on the tile (the percent is recomputed
-# from it against the fleet total); the `by_asset_type` drill-down keeps each
-# engine's real per-type counts. Set to None to fall back to the computed sum.
-PREDICTED_FAILURES_DEMO_COUNT: int | None = 17
+# digits; the client demo calls for a larger predicted-failure headline. These
+# per-type counts override the computed ones on the tile: the headline is their
+# SUM (so the tile and its by_asset_type drill-down reconcile), and every
+# percent is recomputed against the relevant total. Each count is kept within
+# that type's own high-risk population so the split stays credible. Dock is not
+# listed - it shares a physical bay with the charger and is not pooled into the
+# headline total. Set to None to fall back to the computed CRITICAL-risk counts.
+PREDICTED_FAILURES_DEMO_BREAKDOWN: dict[str, int] | None = {
+    "battery": 2,
+    "charger": 7,
+    "station": 3,
+    "vehicle": 5,
+}
 
 
 def get_fleet_risk_summary() -> dict:
@@ -2007,14 +2015,25 @@ def get_fleet_risk_summary() -> dict:
     but only the charger is pooled into `total`, since dock and charger are
     the same physical bay and counting both would double it.
 
-    The predicted_failures headline is a demo figure - see
-    PREDICTED_FAILURES_DEMO_COUNT."""
+    The predicted_failures figures are a demo headline - see
+    PREDICTED_FAILURES_DEMO_BREAKDOWN."""
     pooled_by_type = {
         "battery": _battery_risk_counts(),
         "charger": _charger_risk_counts(),
         "station": _station_risk_counts(),
         "vehicle": _vehicle_risk_counts(),
     }
+
+    # Apply the demo predicted-failure breakdown onto each pooled type, so the
+    # by_asset_type drill-down reconciles with the headline (which is the sum
+    # below). Each type's percent is recomputed against its own total.
+    if PREDICTED_FAILURES_DEMO_BREAKDOWN is not None:
+        for asset_type, count in PREDICTED_FAILURES_DEMO_BREAKDOWN.items():
+            if asset_type in pooled_by_type:
+                pooled_by_type[asset_type]["predicted_failures"] = {
+                    **_distribution_bucket(count, pooled_by_type[asset_type]["total"]),
+                    "note": None,
+                }
 
     total = sum(v["total"] for v in pooled_by_type.values())
     counts = {
@@ -2023,12 +2042,6 @@ def get_fleet_risk_summary() -> dict:
     }
 
     by_type = {**pooled_by_type, "dock": _dock_risk_counts()}
-
-    predicted_failures_count = (
-        PREDICTED_FAILURES_DEMO_COUNT
-        if PREDICTED_FAILURES_DEMO_COUNT is not None
-        else counts["predicted_failures"]
-    )
 
     return {
         "total": total,
@@ -2039,7 +2052,7 @@ def get_fleet_risk_summary() -> dict:
             **_distribution_bucket(counts["maintenance_due"], total),
             "note": MAINTENANCE_DUE_NOTE,
         },
-        "predicted_failures": {**_distribution_bucket(predicted_failures_count, total), "note": None},
+        "predicted_failures": {**_distribution_bucket(counts["predicted_failures"], total), "note": None},
         "by_asset_type": by_type,
     }
 
