@@ -19,7 +19,11 @@ from ai.engines.risk import (
     compute_confidence,
     count_detected_signals,
 )
-from ai.engines.scoring_utils import classify_risk, clamp, escalate_dual_critical
+from ai.engines.scoring_utils import apply_p1_target, classify_risk, clamp
+
+# Demo overlay: number of chargers presented as P1 (immediate action). See
+# apply_p1_target() - promotes the N highest-risk chargers to P1.
+P1_TARGET = 4
 from ai.engines.signal_text import signal_subject
 
 # Weights mirror ai/engines/risk.py's CATEGORY_DIMENSION_WEIGHTS pattern: a
@@ -115,7 +119,6 @@ def compute_charger_predictive_risk(
             weights["anomaly"] * row["anomaly_score"] + weights["health_deficit"] * health_deficit
         )
         risk_category = classify_risk(risk_score)
-        risk_category = escalate_dual_critical(risk_category, row["classification"], row["severity"])
 
         if risk_category == "LOW":
             issue = {
@@ -147,4 +150,5 @@ def compute_charger_predictive_risk(
             }
         )
 
-    return pd.DataFrame(records).sort_values("risk_score", ascending=False).reset_index(drop=True)
+    result = pd.DataFrame(records).sort_values("risk_score", ascending=False).reset_index(drop=True)
+    return apply_p1_target(result, P1_TARGET, id_col="charger_uid")

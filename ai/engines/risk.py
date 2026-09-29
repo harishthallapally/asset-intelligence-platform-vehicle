@@ -18,7 +18,7 @@ from __future__ import annotations
 
 import pandas as pd
 
-from ai.engines.scoring_utils import clamp, classify_risk, escalate_dual_critical
+from ai.engines.scoring_utils import clamp, classify_risk
 from ai.engines.signal_text import signal_subject
 
 # risk_score = RISK_WEIGHTS.anomaly * anomaly_score + RISK_WEIGHTS.health_deficit * (100 - health_score)
@@ -211,7 +211,6 @@ def compute_predictive_risk(
             weights["anomaly"] * row["anomaly_score"] + weights["health_deficit"] * health_deficit
         )
         risk_category = classify_risk(risk_score)
-        risk_category = escalate_dual_critical(risk_category, row["classification"], row["severity"])
         if risk_category == "LOW":
             # Don't name a specific subsystem off noise-level deviations —
             # naming one here would be false precision on an asset that

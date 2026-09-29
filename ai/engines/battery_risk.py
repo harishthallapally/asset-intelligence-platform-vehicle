@@ -19,7 +19,7 @@ from ai.engines.risk import (
     compute_confidence,
     count_detected_signals,
 )
-from ai.engines.scoring_utils import apply_p1_target, classify_risk, clamp, escalate_dual_critical
+from ai.engines.scoring_utils import apply_p1_target, classify_risk, clamp
 
 # Demo overlay: number of batteries presented as P1 (immediate action). See
 # apply_p1_target() - promotes the N highest-risk batteries to P1.
@@ -117,7 +117,6 @@ def compute_battery_predictive_risk(
             weights["anomaly"] * row["anomaly_score"] + weights["health_deficit"] * health_deficit
         )
         risk_category = classify_risk(risk_score)
-        risk_category = escalate_dual_critical(risk_category, row["classification"], row["severity"])
 
         if risk_category == "LOW":
             issue = {
