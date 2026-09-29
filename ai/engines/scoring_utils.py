@@ -98,3 +98,20 @@ def classify_risk(score: float) -> str:
     if score >= 31:
         return "MODERATE"
     return "LOW"
+
+
+def escalate_dual_critical(risk_category: str, health_classification, anomaly_severity) -> str:
+    """Dual-critical guardrail on the blended risk category.
+
+    risk_score blends anomaly (0.6) and health deficit (0.4), so an asset with a
+    very high anomaly but only moderately-low health can land just under the
+    CRITICAL band (>=81) - e.g. anomaly 90.9 + health 48.9 blends to 75.0, which
+    is HIGH -> P2. When BOTH the condition (health_classification) and the live
+    behaviour (anomaly_severity) already read CRITICAL, presenting that asset as
+    P2 reads as an inconsistency to an operator. This escalates such an asset to
+    CRITICAL, which cascades priority (-> P1) and the prediction window through
+    the existing PRIORITY_MAP / PREDICTION_WINDOW_MAP. It only ever escalates -
+    it never downgrades a category the score already earned."""
+    if str(health_classification) == "CRITICAL" and str(anomaly_severity) == "CRITICAL":
+        return "CRITICAL"
+    return risk_category

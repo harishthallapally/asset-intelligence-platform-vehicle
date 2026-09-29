@@ -29,7 +29,7 @@ from ai.engines.risk import (
     compute_confidence,
     count_detected_signals,
 )
-from ai.engines.scoring_utils import classify_risk, clamp
+from ai.engines.scoring_utils import classify_risk, clamp, escalate_dual_critical
 from ai.engines.signal_text import signal_subject
 
 # Scenario -> the vehicle_health dimensions that evidence it. A secondary
@@ -141,6 +141,7 @@ def compute_vehicle_predictive_risk(
             weights["anomaly"] * row["anomaly_score"] + weights["health_deficit"] * health_deficit
         )
         risk_category = classify_risk(risk_score)
+        risk_category = escalate_dual_critical(risk_category, row["classification"], row["severity"])
 
         if risk_category == "LOW":
             issue = {
