@@ -115,3 +115,30 @@ def escalate_dual_critical(risk_category: str, health_classification, anomaly_se
     if str(health_classification) == "CRITICAL" and str(anomaly_severity) == "CRITICAL":
         return "CRITICAL"
     return risk_category
+
+
+def apply_p1_target(
+    df: "pd.DataFrame",
+    target: int | None,
+    id_col: str,
+    critical_window: str = "48 hours",
+) -> "pd.DataFrame":
+    """Demo overlay: present exactly `target` P1 assets for a type.
+
+    The organic pipeline yields whatever P1 count the blended risk scores and the
+    dual-critical guardrail produce. For a scripted demo we want a fixed number of
+    P1 (immediate-action) assets per asset type. This promotes the `target`
+    highest-risk assets to CRITICAL / P1 / critical prediction window; it only
+    promotes, so the targets are chosen at or above the organic P1 count and
+    nothing that already earned P1 is demoted. risk_score itself is left as the
+    honest blend - a promoted asset can therefore sit below the 81 CRITICAL score
+    line, exactly as the organically dual-critical-escalated assets already do.
+    Pass target=None (or 0) to leave a type untouched."""
+    if df.empty or not target or target <= 0:
+        return df
+    top_ids = set(df.sort_values("risk_score", ascending=False)[id_col].head(target))
+    mask = df[id_col].isin(top_ids)
+    df.loc[mask, "risk_category"] = "CRITICAL"
+    df.loc[mask, "priority"] = "P1"
+    df.loc[mask, "prediction_window"] = critical_window
+    return df

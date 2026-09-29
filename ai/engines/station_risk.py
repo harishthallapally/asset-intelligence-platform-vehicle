@@ -18,7 +18,11 @@ from ai.engines.risk import (
     compute_confidence,
     count_detected_signals,
 )
-from ai.engines.scoring_utils import classify_risk, clamp, escalate_dual_critical
+from ai.engines.scoring_utils import apply_p1_target, classify_risk, clamp, escalate_dual_critical
+
+# Demo overlay: number of stations presented as P1 (immediate action). See
+# apply_p1_target() - promotes the N highest-risk stations to P1.
+P1_TARGET = 8
 from ai.engines.signal_text import signal_subject
 
 CATEGORY_DIMENSION_WEIGHTS: dict[str, dict[str, float]] = {
@@ -137,4 +141,5 @@ def compute_station_predictive_risk(
             }
         )
 
-    return pd.DataFrame(records).sort_values("risk_score", ascending=False).reset_index(drop=True)
+    result = pd.DataFrame(records).sort_values("risk_score", ascending=False).reset_index(drop=True)
+    return apply_p1_target(result, P1_TARGET, id_col="station_id")
