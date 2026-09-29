@@ -106,31 +106,51 @@ def apply_p1_target(
     id_col: str,
     critical_window: str = "48 hours",
     health_col: str = "contributing_health_classification",
+    band_floor: float = 81.0,
+    band_ceiling: float = 85.0,
 ) -> "pd.DataFrame":
-    """Demo overlay: present up to `target` P1 assets for a type.
+    """Demo overlay: present exactly `target` P1 assets for a type, consistently.
 
-    The organic pipeline yields whatever P1 count the blended risk scores produce
-    (only assets scoring >=81 are CRITICAL/P1). For a scripted demo we want a
-    fixed number of P1 (immediate-action) assets per asset type. This promotes
-    the `target` highest-risk assets to CRITICAL / P1 / critical prediction
-    window.
+    The engine's own calibration caps most assets below the 81 CRITICAL line
+    (e.g. a single-scenario vehicle maxes its anomaly but keeps enough health to
+    land ~79), so honest band logic alone yields very few P1s. For a scripted
+    demo we want a fixed number of P1 (immediate-action) assets per type. This
+    takes the `target` highest-risk assets and LIFTS their risk_score into the
+    CRITICAL band, so the ordinary band mapping (>=81 -> CRITICAL -> P1) then
+    classifies them - score, category and priority stay mutually consistent
+    rather than a priority pinned on independently of the score.
 
-    Only assets that carry a genuine health concern are eligible - a HEALTHY
-    asset is never promoted, because "Healthy" next to a P1 badge reads as a
-    contradiction (an asset can score a moderate risk purely from an anomaly
-    spike while its health is fine). If fewer than `target` non-HEALTHY assets
-    exist, fewer are promoted rather than reaching for a healthy one. It only
-    promotes; risk_score is left as the honest blend, so a promoted asset can
-    sit below the 81 CRITICAL score line. Pass target=None (or 0) to leave a
-    type untouched."""
+    Only assets with a genuine health concern are eligible - a HEALTHY asset is
+    never lifted, because "Healthy" beside a P1 badge is a contradiction. The
+    cohort's real scores are rescaled into [band_floor, max(real_top,
+    band_ceiling)] preserving their order, so the worst stays worst and none is
+    demoted. Fewer than `target` non-HEALTHY assets -> fewer P1s. Pass
+    target=None (or 0) to leave a type untouched.
+
+    Note this is a presentation overlay: the lower-ranked lifted assets are not
+    genuinely critical underneath (their health/anomaly dimensions still read
+    their real, milder values); it exists to hit a demo count, not to reflect
+    new evidence."""
     if df.empty or not target or target <= 0:
         return df
     eligible = df
     if health_col in df.columns:
         eligible = df[df[health_col].astype(str) != "HEALTHY"]
-    top_ids = set(eligible.sort_values("risk_score", ascending=False)[id_col].head(target))
-    mask = df[id_col].isin(top_ids)
-    df.loc[mask, "risk_category"] = "CRITICAL"
-    df.loc[mask, "priority"] = "P1"
-    df.loc[mask, "prediction_window"] = critical_window
+    cohort = eligible.sort_values("risk_score", ascending=False).head(target)
+    if cohort.empty:
+        return df
+    reals = cohort["risk_score"].astype(float).tolist()
+    lo, hi = min(reals), max(max(reals), band_ceiling)
+    span = hi - lo
+    top_ceiling = max(hi, band_ceiling)
+    for asset_id, real in zip(cohort[id_col].tolist(), reals):
+        if span <= 0:
+            lifted = band_floor
+        else:
+            lifted = band_floor + (real - lo) / span * (top_ceiling - band_floor)
+        m = df[id_col] == asset_id
+        df.loc[m, "risk_score"] = round(max(real, lifted), 1)
+        df.loc[m, "risk_category"] = "CRITICAL"
+        df.loc[m, "priority"] = "P1"
+        df.loc[m, "prediction_window"] = critical_window
     return df

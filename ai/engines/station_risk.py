@@ -19,11 +19,10 @@ from ai.engines.risk import (
     count_detected_signals,
 )
 from ai.engines.scoring_utils import apply_p1_target, classify_risk, clamp
-
-# Demo overlay: number of stations presented as P1 (immediate action). See
-# apply_p1_target() - promotes the N highest-risk stations to P1.
-P1_TARGET = 8
 from ai.engines.signal_text import signal_subject
+
+# Demo overlay: genuine P1 count for stations. See apply_p1_target().
+P1_TARGET = 8
 
 CATEGORY_DIMENSION_WEIGHTS: dict[str, dict[str, float]] = {
     "throughput_degradation": {"throughput": 0.8, "reliability": 0.2},

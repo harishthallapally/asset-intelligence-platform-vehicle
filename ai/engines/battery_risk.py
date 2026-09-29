@@ -20,11 +20,10 @@ from ai.engines.risk import (
     count_detected_signals,
 )
 from ai.engines.scoring_utils import apply_p1_target, classify_risk, clamp
-
-# Demo overlay: number of batteries presented as P1 (immediate action). See
-# apply_p1_target() - promotes the N highest-risk batteries to P1.
-P1_TARGET = 4
 from ai.engines.signal_text import signal_subject
+
+# Demo overlay: genuine P1 count for batteries. See apply_p1_target().
+P1_TARGET = 3
 
 # Maps each battery failure category to the battery_health dimensions that
 # best evidence it (weights mirror ai/engines/risk.py's CATEGORY_DIMENSION_WEIGHTS

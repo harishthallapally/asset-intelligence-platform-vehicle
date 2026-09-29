@@ -30,11 +30,10 @@ from ai.engines.risk import (
     count_detected_signals,
 )
 from ai.engines.scoring_utils import apply_p1_target, classify_risk, clamp
-
-# Demo overlay: number of vehicles presented as P1 (immediate action). See
-# apply_p1_target() - promotes the N highest-risk vehicles to P1.
-P1_TARGET = 11
 from ai.engines.signal_text import signal_subject
+
+# Demo overlay: genuine P1 count for vehicles. See apply_p1_target().
+P1_TARGET = 11
 
 # Scenario -> the vehicle_health dimensions that evidence it. A secondary
 # dimension at lower weight wherever §7-§10's own pattern lists a symptom

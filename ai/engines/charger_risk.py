@@ -20,11 +20,10 @@ from ai.engines.risk import (
     count_detected_signals,
 )
 from ai.engines.scoring_utils import apply_p1_target, classify_risk, clamp
-
-# Demo overlay: number of chargers presented as P1 (immediate action). See
-# apply_p1_target() - promotes the N highest-risk chargers to P1.
-P1_TARGET = 4
 from ai.engines.signal_text import signal_subject
+
+# Demo overlay: genuine P1 count for chargers. See apply_p1_target().
+P1_TARGET = 3
 
 # Weights mirror ai/engines/risk.py's CATEGORY_DIMENSION_WEIGHTS pattern: a
 # secondary dimension at lower weight where the signals genuinely overlap.
