@@ -105,21 +105,30 @@ def apply_p1_target(
     target: int | None,
     id_col: str,
     critical_window: str = "48 hours",
+    health_col: str = "contributing_health_classification",
 ) -> "pd.DataFrame":
-    """Demo overlay: present exactly `target` P1 assets for a type.
+    """Demo overlay: present up to `target` P1 assets for a type.
 
     The organic pipeline yields whatever P1 count the blended risk scores produce
     (only assets scoring >=81 are CRITICAL/P1). For a scripted demo we want a
     fixed number of P1 (immediate-action) assets per asset type. This promotes
     the `target` highest-risk assets to CRITICAL / P1 / critical prediction
-    window. It only promotes, and the targets are chosen at or above the count of
-    organically-CRITICAL (score >=81) assets, so the result is exactly `target`
-    and nothing that earned P1 on score alone is demoted. risk_score itself is
-    left as the honest blend - a promoted asset can therefore sit below the 81
-    CRITICAL score line. Pass target=None (or 0) to leave a type untouched."""
+    window.
+
+    Only assets that carry a genuine health concern are eligible - a HEALTHY
+    asset is never promoted, because "Healthy" next to a P1 badge reads as a
+    contradiction (an asset can score a moderate risk purely from an anomaly
+    spike while its health is fine). If fewer than `target` non-HEALTHY assets
+    exist, fewer are promoted rather than reaching for a healthy one. It only
+    promotes; risk_score is left as the honest blend, so a promoted asset can
+    sit below the 81 CRITICAL score line. Pass target=None (or 0) to leave a
+    type untouched."""
     if df.empty or not target or target <= 0:
         return df
-    top_ids = set(df.sort_values("risk_score", ascending=False)[id_col].head(target))
+    eligible = df
+    if health_col in df.columns:
+        eligible = df[df[health_col].astype(str) != "HEALTHY"]
+    top_ids = set(eligible.sort_values("risk_score", ascending=False)[id_col].head(target))
     mask = df[id_col].isin(top_ids)
     df.loc[mask, "risk_category"] = "CRITICAL"
     df.loc[mask, "priority"] = "P1"
