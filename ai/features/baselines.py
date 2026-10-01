@@ -2,6 +2,15 @@ from __future__ import annotations
 
 import pandas as pd
 
+# Scoring aggregates telemetry to daily buckets, so the window's end date is a
+# date at midnight. The "as of" timestamp shown on the dashboard (scored_at) is
+# this window_end, and we present it at the dataset's actual end-of-day clock
+# time rather than 00:00 - the generated demo data ends at 16:00, so scored_at
+# reads e.g. "2026-10-01 16:00". This only labels window_end (which becomes
+# scored_at); the window math uses window_start, which stays date-based. Keep in
+# sync with the generators' end-of-day time if that changes.
+AS_OF_TIME_OF_DAY = pd.Timedelta(hours=16)
+
 # Metrics used for baseline comparison and downstream ML engines
 BASELINE_METRICS = [
     "charger_temperature_mean",
@@ -134,7 +143,9 @@ def compute_latest_window(
 
     latest = window.groupby("asset_id", as_index=False).agg(agg_map)
     latest["window_start"] = window_start
-    latest["window_end"] = max_date
+    # Label (scored_at) only - carry the dataset's end-of-day clock time so the
+    # "as of" reads 16:00, not midnight. Window filtering above used window_start.
+    latest["window_end"] = pd.Timestamp(max_date).normalize() + AS_OF_TIME_OF_DAY
     latest["window_days"] = window_days
     return latest
 
