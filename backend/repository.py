@@ -21,7 +21,12 @@ from datetime import date, datetime
 import pandas as pd
 
 from ai.asset_config import asset_models
-from ai.asset_model import ASSET_TYPE_2W_EV, ASSET_TYPE_QIS, COMMON_ASSET_COLUMNS
+from ai.asset_model import (
+    ASSET_TYPE_2W_EV,
+    ASSET_TYPE_APP_MOBILE,
+    ASSET_TYPE_QIS,
+    COMMON_ASSET_COLUMNS,
+)
 from ai.datastore import load_processed_table
 from ai.engines.battery_health import compute_battery_health_scores
 from ai.engines.field_actions import create_field_action, list_field_actions
@@ -1968,12 +1973,28 @@ def get_fleet_health_distribution() -> dict:
         # 300 assets, with the per-type breakdown underneath. A dataset with
         # no vehicles contributes a zero-total entry, which is harmless.
         "vehicle": get_vehicle_health_distribution(),
+        # Software joins the pooled total on the same terms as 2W EV. A dataset
+        # with no software assets contributes a zero-total entry, harmlessly.
+        "app": get_app_health_distribution(),
     }
 
     total = sum(v["total"] for v in pooled_by_type.values())
+    # not_scored is read with a default rather than required of every type: it
+    # is a state only the software asset can currently be in (§19.3), and making
+    # four hardware functions each return a permanent zero to say so would be
+    # noise.
+    #
+    # It is DISJOINT from the three health bands - a NOT_SCORED cohort has no
+    # health classification at all - so healthy + warning + critical +
+    # not_scored is the whole population of every type that reports it. Note
+    # `offline` is NOT disjoint and never has been: an offline asset is also
+    # counted in whichever band its last score put it in, so the five buckets
+    # together over-count. That predates this change; it is recorded here
+    # because adding a fifth bucket makes it look like a new discrepancy.
+    _zero = {"count": 0, "percent": 0.0}
     counts = {
-        bucket: sum(v[bucket]["count"] for v in pooled_by_type.values())
-        for bucket in ("healthy", "warning", "critical", "offline")
+        bucket: sum(v.get(bucket, _zero)["count"] for v in pooled_by_type.values())
+        for bucket in ("healthy", "warning", "critical", "offline", "not_scored")
     }
 
     by_type = {**pooled_by_type, "dock": get_dock_health_distribution()}
@@ -2022,6 +2043,7 @@ def get_fleet_risk_summary() -> dict:
         "charger": _charger_risk_counts(),
         "station": _station_risk_counts(),
         "vehicle": _vehicle_risk_counts(),
+        "app": _app_risk_counts(),
     }
 
     # Apply the demo predicted-failure breakdown onto each pooled type, so the
@@ -2190,12 +2212,14 @@ def get_dashboard_command_center() -> dict:
         "chargers": get_chargers_summary(),
         "batteries": get_battery_fleet_summary(),
         "vehicles": get_vehicle_fleet_summary(),
+        "apps": get_app_fleet_summary(),
         "asset_health_distribution": get_fleet_health_distribution(),
         "ai_risk_summary": get_fleet_risk_summary(),
         "battery_health_trend": get_battery_health_trend(),
         "top_critical_alerts": get_fleet_alerts(limit=5),
         "top_at_risk_batteries": get_battery_risk_list(sort_by="risk", order="desc")[:5],
         "top_at_risk_vehicles": get_vehicle_risk_list(sort_by="risk", order="desc", limit=5),
+        "top_at_risk_apps": get_app_risk_list(limit=5),
         "top_failure_reasons": get_top_failure_reasons(limit=5),
     }
 
@@ -3195,6 +3219,449 @@ def list_vehicle_classes() -> list[dict]:
             }
         )
     return classes
+
+
+# ===========================================================================
+# Software assets (V3.0 addendum) - the Command Center slice.
+#
+# Registry-driven, not score-driven: every function below starts from
+# app_cohort_master (all configured cohorts) and LEFT-joins the score tables,
+# for the same reason the charger functions do - and here it is load-bearing
+# rather than defensive. A cohort below §19.3's exposure floor HAS a health row
+# (classified NOT_SCORED) but deliberately has NO risk row, so starting from
+# the risk table would silently drop it from every denominator on the page.
+# That is exactly the failure §24 forbids: a cohort nobody can see must not
+# quietly leave the fleet.
+# ===========================================================================
+
+
+APP_SUMMARY_COLUMNS = [
+    # Common asset model block (§6) - so a cohort row and a QIS row line up in
+    # one cross-asset table (§25).
+    "asset_id",
+    "asset_type",
+    "asset_sub_type",
+    "app_id",
+    "platform",
+    "os_major",
+    "device_class",
+    "manufacturer",
+    "model",
+    "install_count",
+    # The cohort's current release. Lives in firmware_version for the reason
+    # ai/ingestion/pipeline.py's build_app_cohort_assets() explains.
+    "firmware_version",
+    "location",
+    "status",
+    "operational_status",
+    "last_seen",
+    # Derived - joined at read time, never stored (see ai/asset_model.py).
+    "health_score",
+    "health_classification",
+    "window_sessions",
+    "exposure_confidence",
+    "anomaly_score",
+    "anomaly_severity",
+    "risk_score",
+    "risk_category",
+    "priority",
+    "likely_issue",
+    "likely_issue_code",
+    "scenario_id",
+    "confidence",
+    "confidence_band",
+    "prediction_window",
+    "attributed_version",
+    "affected_station_ids",
+    "top_exit_screen",
+    "top_exit_reason",
+    "scored_at",
+]
+
+
+def _app_registry() -> pd.DataFrame:
+    master = _safe_load("asset_master")
+    if master.empty or "asset_type" not in master.columns:
+        return pd.DataFrame()
+    return master[master["asset_type"] == ASSET_TYPE_APP_MOBILE].copy()
+
+
+def _app_overview() -> pd.DataFrame:
+    """One row per cohort: registry facts plus whatever scores exist."""
+    registry = _app_registry()
+    if registry.empty:
+        return pd.DataFrame(columns=APP_SUMMARY_COLUMNS)
+
+    df = registry[[c for c in APP_SUMMARY_COLUMNS if c in registry.columns]].copy()
+
+    health = _safe_load("app_health_scores")
+    if not health.empty:
+        health_cols = [c for c in ("asset_id", "health_score", "classification",
+                                   "window_sessions", "exposure_confidence", "scored_at")
+                       if c in health.columns]
+        df = df.merge(
+            health[health_cols].rename(columns={"classification": "health_classification"}),
+            on="asset_id", how="left",
+        )
+
+    anomaly = _safe_load("app_anomaly_scores")
+    if not anomaly.empty:
+        df = df.merge(
+            anomaly[["asset_id", "anomaly_score", "severity"]].rename(
+                columns={"severity": "anomaly_severity"}),
+            on="asset_id", how="left",
+        )
+
+    risk = _safe_load("app_predictive_risk")
+    if not risk.empty:
+        risk_cols = [c for c in ("asset_id", "risk_score", "risk_category", "priority",
+                                 "likely_issue", "likely_issue_code", "scenario_id",
+                                 "confidence", "confidence_band", "prediction_window",
+                                 "attributed_version", "affected_station_ids",
+                                 "top_exit_screen", "top_exit_reason")
+                     if c in risk.columns]
+        df = df.merge(risk[risk_cols], on="asset_id", how="left")
+
+    return df
+
+
+def list_apps(
+    classification: str | None = None,
+    risk_category: str | None = None,
+    platform: str | None = None,
+    device_class: str | None = None,
+    manufacturer: str | None = None,
+    app_version: str | None = None,
+    location: str | None = None,
+    priority: str | None = None,
+    issue_code: str | None = None,
+    scenario_id: str | None = None,
+    scored_only: bool = False,
+) -> list[dict]:
+    """§24's filter set at cohort granularity - the shared Health / Risk /
+    Priority / Issue / Location filters, plus the four that only mean something
+    for software: platform, device class, device brand and app version.
+
+    `scored_only` drops cohorts below §19.3's exposure floor. It defaults to
+    FALSE, so a plain list shows the whole fleet including what cannot be seen -
+    an unscorable cohort disappearing from the asset list by default is how it
+    ends up forgotten. Ranked queues set it True (see get_app_risk_list())."""
+    df = _app_overview()
+    if df.empty:
+        return []
+
+    filters = [
+        ("health_classification", classification, True),
+        ("risk_category", risk_category, True),
+        ("platform", platform, True),
+        ("device_class", device_class, True),
+        ("manufacturer", manufacturer, True),
+        ("firmware_version", app_version, False),
+        ("priority", priority, True),
+        ("likely_issue_code", issue_code, False),
+        ("scenario_id", scenario_id, True),
+    ]
+    for column, value, uppercase in filters:
+        if value and column in df.columns:
+            df = df[df[column] == (value.upper() if uppercase else value)]
+
+    if location and "location" in df.columns:
+        df = df[df["location"].fillna("").str.contains(location, case=False, na=False)]
+
+    if scored_only and "risk_score" in df.columns:
+        df = df[df["risk_score"].notna()]
+
+    cols = [c for c in APP_SUMMARY_COLUMNS if c in df.columns]
+    return _records(df[cols])
+
+
+def get_app_fleet_summary() -> dict:
+    """§24's software block on the Command Center.
+
+    Shaped like VehicleFleetSummary so the dashboard can render the asset types
+    side by side, plus the three figures that only mean something for software:
+    `not_scored` (§19.3's exposure floor), `release_attributed` (how many named
+    risks §20 pins on a specific build), and the platform split, which is what
+    makes §9.2's observability asymmetry visible rather than buried."""
+    overview = _app_overview()
+    total = len(overview)
+    if total == 0:
+        return {
+            "total": 0, "healthy": 0, "watch": 0, "at_risk": 0, "critical": 0,
+            "not_scored": 0, "high_risk_count": 0, "predicted_failure_count": 0,
+            "average_health_score": None, "as_of": None, "by_platform": {},
+            "total_installs": 0, "release_attributed": 0,
+        }
+
+    classification = overview.get("health_classification", pd.Series(dtype=object))
+    risk_category = overview.get("risk_category", pd.Series(dtype=object))
+    scored = (
+        overview[overview["health_score"].notna()]
+        if "health_score" in overview.columns else overview.iloc[0:0]
+    )
+
+    return {
+        "total": total,
+        "healthy": int((classification == "HEALTHY").sum()),
+        "watch": int((classification == "WATCH").sum()),
+        "at_risk": int((classification == "AT_RISK").sum()),
+        "critical": int((classification == "CRITICAL").sum()),
+        # §24: its own state, never folded into HEALTHY.
+        "not_scored": int((classification == "NOT_SCORED").sum()),
+        "high_risk_count": int(risk_category.isin(["HIGH", "CRITICAL"]).sum()),
+        "predicted_failure_count": int((risk_category == "CRITICAL").sum()),
+        # Averaged over SCORED cohorts only - otherwise the fleet average would
+        # depend on how many cohorts we cannot see.
+        "average_health_score": _sanitize(round(float(scored["health_score"].mean()), 1))
+        if not scored.empty and scored["health_score"].notna().any() else None,
+        "as_of": _sanitize(overview["scored_at"].max()) if "scored_at" in overview.columns else None,
+        "by_platform": {
+            str(k): int(v) for k, v in overview["platform"].value_counts().to_dict().items()
+        } if "platform" in overview.columns else {},
+        "total_installs": int(overview["install_count"].fillna(0).sum())
+        if "install_count" in overview.columns else 0,
+        # Keyed on likely_issue_code, not likely_issue: the latter is populated
+        # on every row, carrying "No significant risk identified" for the LOW
+        # ones, so testing it counted the whole scored fleet.
+        "release_attributed": int(
+            (overview["attributed_version"].notna() & overview["likely_issue_code"].notna()).sum()
+        ) if {"attributed_version", "likely_issue_code"} <= set(overview.columns) else 0,
+    }
+
+
+def get_app_risk_list(
+    sort_by: str = "risk", order: str = "desc", limit: int | None = None
+) -> list[dict]:
+    """Risk-ranked cohort list - same shape and sort options as
+    /vehicles/risk/top and /batteries/risk/top.
+
+    scored_only=True is not an optimisation: a cohort below §19.3's exposure
+    floor has no risk estimate at all, and a ranked queue is exactly where an
+    absent number would be read as a low one."""
+    rows = list_apps(scored_only=True)
+    if not rows:
+        return []
+    reverse = order == "desc"
+    if sort_by == "priority":
+        rows.sort(key=lambda r: (r.get("priority") or "P9", -(r.get("risk_score") or 0)), reverse=reverse)
+    else:
+        rows.sort(key=lambda r: (r.get("risk_score") is not None, r.get("risk_score") or 0), reverse=reverse)
+    return rows[:limit] if limit else rows
+
+
+def get_app_detail(asset_id: str) -> dict | None:
+    """§26/§27's software Asset 360 - registry, health dimensions, risk,
+    recommendation, exposure and the exit-reason breakdown.
+
+    `telemetry_profile` names the panels this asset type expects, exactly as
+    the vehicle detail does: §18 requires Asset 360 to change by asset type, and
+    stating the panels in the response means a dashboard switches on data rather
+    than on a hardcoded per-type template."""
+    overview = _app_overview()
+    if overview.empty:
+        return None
+    row = overview[overview["asset_id"] == asset_id]
+    if row.empty:
+        return None
+
+    cols = [c for c in APP_SUMMARY_COLUMNS if c in overview.columns]
+    detail = _records(row[cols])[0]
+
+    health = _safe_load("app_health_scores")
+    h = health[health["asset_id"] == asset_id] if not health.empty else health
+    if not h.empty:
+        hrow = h.iloc[0]
+        detail["dimension_scores"] = {
+            dimension: _sanitize(hrow.get(f"{dimension}_score"))
+            for dimension in ("stability", "performance", "resources", "network",
+                              "peripheral", "operational")
+        }
+        detail["contributing_signals"] = _split_semicolon(hrow.get("contributing_signals"))
+    else:
+        detail["dimension_scores"] = None
+        detail["contributing_signals"] = []
+
+    anomaly = _safe_load("app_anomaly_scores")
+    a = anomaly[anomaly["asset_id"] == asset_id] if not anomaly.empty else anomaly
+    detail["detected_signals"] = _split_semicolon(a.iloc[0]["detected_signals"]) if not a.empty else []
+
+    risk = _safe_load("app_predictive_risk")
+    r = risk[risk["asset_id"] == asset_id] if not risk.empty else risk
+    detail["risk_note"] = _sanitize(r.iloc[0]["risk_note"]) if not r.empty else None
+
+    recs = _safe_load("app_recommendations")
+    rec = recs[recs["asset_id"] == asset_id] if not recs.empty else recs
+    if not rec.empty:
+        rrow = rec.iloc[0]
+        detail["sla"] = rrow.get("sla")
+        detail["business_impact"] = rrow.get("business_impact")
+        # §22: the action class and its owning team travel with the action.
+        # An action with no owner is how a finding dies in a dashboard.
+        detail["action_class"] = rrow.get("action_class")
+        detail["owner"] = rrow.get("owner")
+        detail["recommended_action"] = rrow.get("recommended_action")
+        detail["suggested_checks"] = _split_semicolon(rrow.get("suggested_checks"))
+    else:
+        for field in ("sla", "business_impact", "action_class", "owner", "recommended_action"):
+            detail[field] = None
+        detail["suggested_checks"] = []
+
+    detail["exit_breakdown"] = get_app_exit_breakdown(asset_id)
+    detail["telemetry_profile"] = [
+        "crash_rate", "anr_rate", "oom_rate", "cold_start_p95_ms",
+        "main_thread_block_p95_ms", "frozen_frame_rate", "peak_rss_mb_p95",
+        "api_error_rate", "api_latency_p95_ms", "ble_connect_success_rate",
+        "swap_flow_completion_rate", "memory_pressure_critical_share",
+        "background_termination_rate", "exposure", "release", "exits",
+        "health", "risk",
+    ]
+    return detail
+
+
+# Metrics the §27 trend panel plots, one per dimension plus the exposure that
+# every rate on the page is measured against.
+APP_TREND_COLUMNS = [
+    "date", "sessions",
+    "crash_rate", "anr_rate", "oom_rate", "background_termination_rate",
+    "cold_start_p95_ms", "main_thread_block_p95_ms", "frozen_frame_rate",
+    "peak_rss_mb_p95", "thermal_throttled_share",
+    "api_error_rate", "api_latency_p95_ms",
+    "ble_connect_success_rate", "ble_gatt_error_rate",
+    "swap_flow_completion_rate", "memory_pressure_critical_share",
+]
+
+
+def get_app_trend(asset_id: str, days: int = 30) -> list[dict]:
+    """§27's trend panel. Served from app_daily_features rather than the raw
+    rollups: the daily aggregates are what the engines actually scored, so a
+    chart drawn from them matches the health score sitting beside it - and the
+    rates there are exposure-weighted (see ai/features/app_engineering.py),
+    which the raw hourly rows are not."""
+    daily = _safe_load("app_daily_features")
+    if daily.empty:
+        return []
+    subset = daily[daily["asset_id"] == asset_id].sort_values("date")
+    if days:
+        subset = subset.tail(days)
+    cols = [c for c in APP_TREND_COLUMNS if c in subset.columns]
+    return _records(subset[cols])
+
+
+def get_app_exit_breakdown(asset_id: str, days: int = 7) -> dict | None:
+    """§8's labelled terminations for one cohort, over the scoring window.
+
+    This is the view the rollups cannot give: which failure mode, on which
+    screen. `by_reason` uses the normalised cross-platform enum, so an Android
+    REASON_ANR and an iOS watchdog exit are comparable rows rather than two
+    vendors' vocabularies."""
+    events = _safe_load("app_exit_events")
+    if events.empty:
+        return None
+    subset = events[events["asset_id"] == asset_id]
+    if subset.empty:
+        return {"total": 0, "window_days": days, "by_reason": {}, "by_screen": {},
+                "foreground_share": None}
+
+    if "timestamp" in subset.columns and subset["timestamp"].notna().any():
+        cutoff = events["timestamp"].max() - pd.Timedelta(days=days)
+        subset = subset[subset["timestamp"] >= cutoff]
+    if subset.empty:
+        return {"total": 0, "window_days": days, "by_reason": {}, "by_screen": {},
+                "foreground_share": None}
+
+    by_reason = {str(k): int(v) for k, v in subset["exit_reason"].value_counts().to_dict().items()}
+    by_screen = {
+        str(k): int(v)
+        for k, v in subset["screen_name"].value_counts().head(5).to_dict().items()
+    } if "screen_name" in subset.columns else {}
+    foreground = (
+        round(float(subset["foreground"].mean()), 3)
+        if "foreground" in subset.columns and subset["foreground"].notna().any() else None
+    )
+    return {
+        "total": int(len(subset)),
+        "window_days": days,
+        "by_reason": by_reason,
+        "by_screen": by_screen,
+        "foreground_share": foreground,
+    }
+
+
+# §23 is explicit that co-occurrence must never be presented as proven
+# causation. The note travels with the payload rather than living in a UI
+# string, so every consumer of this endpoint carries the same caveat.
+APP_LINKAGE_NOTE = (
+    "Stations whose swap sessions co-occur with this cohort's Bluetooth failures "
+    "over the scoring window. This is correlation across two independently scored "
+    "asset types, not a demonstrated cause - confirm station hardware health "
+    "before attributing a swap failure to either side."
+)
+
+
+def get_app_linkage(asset_id: str) -> dict | None:
+    """§23's cross-asset view, software side: the stations this cohort's
+    Bluetooth failures were touching, with each station's own current score.
+
+    This is the endpoint the whole addendum is justified by. A swap failure at a
+    station whose charger and battery are healthy, alongside a cohort whose BLE
+    success rate has collapsed, is a software regression - and nobody holding
+    only one of the two tables can see it."""
+    overview = _app_overview()
+    if overview.empty:
+        return None
+    row = overview[overview["asset_id"] == asset_id]
+    if row.empty:
+        return None
+
+    station_ids = _split_semicolon(row.iloc[0].get("affected_station_ids"))
+    stations: list[dict] = []
+    if station_ids:
+        scores = get_station_scores_overview()
+        for station_id in station_ids:
+            match = scores[scores["station_id"] == station_id] if not scores.empty else scores
+            stations.append(_records(match)[0] if not match.empty else {"station_id": station_id})
+
+    return {
+        "asset_id": asset_id,
+        "likely_issue": _sanitize(row.iloc[0].get("likely_issue")),
+        "scenario_id": _sanitize(row.iloc[0].get("scenario_id")),
+        "affected_station_ids": station_ids,
+        "stations": stations,
+        "correlation_note": APP_LINKAGE_NOTE,
+    }
+
+
+def get_app_health_distribution() -> dict:
+    """Software slice of the pooled 'Asset Health Distribution' donut.
+
+    Same 3-bucket collapse every other asset type uses, plus a fifth bucket the
+    others never populate: not_scored. It is counted in `total` but kept out of
+    healthy/warning/critical, so the donut's segments still sum to the total
+    while never implying that an unobservable cohort is a healthy one."""
+    fleet = get_app_fleet_summary()
+    total = fleet["total"]
+    return {
+        "total": total,
+        "healthy": _distribution_bucket(fleet["healthy"], total),
+        "warning": _distribution_bucket(fleet["watch"] + fleet["at_risk"], total),
+        "critical": _distribution_bucket(fleet["critical"], total),
+        "offline": _distribution_bucket(0, total),
+        "not_scored": _distribution_bucket(fleet["not_scored"], total),
+    }
+
+
+def _app_risk_counts() -> dict:
+    """Software slice of get_fleet_risk_summary(). maintenance_due is the same
+    WATCH-based approximation every other asset type uses - see
+    MAINTENANCE_DUE_NOTE."""
+    fleet = get_app_fleet_summary()
+    total = fleet["total"]
+    return {
+        "total": total,
+        "high_risk_assets": _distribution_bucket(fleet["high_risk_count"], total),
+        "maintenance_due": _distribution_bucket(fleet["watch"], total),
+        "predicted_failures": _distribution_bucket(fleet["predicted_failure_count"], total),
+    }
 
 
 def get_asset_type_counts() -> dict:

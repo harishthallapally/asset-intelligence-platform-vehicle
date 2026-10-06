@@ -69,6 +69,92 @@ def deviation_penalty_vectorized(z: pd.Series, direction: str = "high_bad") -> p
     return (100.0 - penalty).clip(lower=0.0, upper=100.0)
 
 
+# ---------------------------------------------------------------------------
+# Exposure-aware rate scoring - V3.0 addendum §19.3.
+#
+# Every metric the hardware asset types score is an absolute reading: a
+# temperature, a current, a duration. Almost every software metric is a RATIO
+# with an exposure denominator - crashes per session, swap completions per
+# attempt. The variance of such a ratio is binomial and depends on that
+# denominator, which the z-score machinery above has no way to know: a cohort
+# with 40 sessions and 2 crashes sits at 5%, twenty times the fleet rate, and
+# will clear any fixed z-threshold on noise alone. Left unhandled, the entire
+# predictive queue fills with the smallest cohorts in the fleet.
+#
+# §19.3 permits either a Wilson score interval bound or empirical-Bayes
+# shrinkage. Shrinkage is implemented here because it returns a POINT estimate,
+# which the existing baseline / z-score / health chain consumes with no change
+# at all; a Wilson bound would make every rate an interval and force every
+# downstream consumer to learn about intervals to gain the same protection.
+#
+# These live in shared code, not in the software-asset engines, because they
+# apply to any rate on any asset type - swap_success_rate and offline_rate have
+# exactly the same problem and are simply never computed on a small enough
+# population today for it to have shown up.
+# ---------------------------------------------------------------------------
+
+
+def shrink_rate(
+    successes: pd.Series,
+    trials: pd.Series,
+    prior_rate: float,
+    prior_strength: float,
+) -> pd.Series:
+    """Empirical-Bayes shrinkage of a rate toward `prior_rate`.
+
+    (successes + k*prior) / (trials + k), where k is `prior_strength` expressed
+    in the same units as `trials` - so k is literally "how many trials' worth of
+    evidence the prior is worth". Setting it to the exposure at which the rate
+    is trusted outright gives the behaviour §19.3 asks for: a cohort at that
+    exposure is pulled halfway to the fleet mean, a cohort far above it is
+    essentially untouched, and a cohort far below it reads close to the fleet
+    mean rather than as a wild outlier.
+
+    Rows with zero or missing trials return NaN rather than the prior: no
+    exposure is no measurement, and emitting the fleet mean there would present
+    an assumption as an observation.
+    """
+    trials = trials.astype(float)
+    successes = successes.astype(float)
+    usable = trials.notna() & (trials > 0) & successes.notna()
+    shrunk = pd.Series(np.nan, index=trials.index, dtype=float)
+    shrunk.loc[usable] = (
+        (successes[usable] + prior_strength * prior_rate) / (trials[usable] + prior_strength)
+    )
+    return shrunk
+
+
+def exposure_weighted_rate(successes: pd.Series, trials: pd.Series) -> float:
+    """The pooled rate across a group - total successes over total trials.
+
+    Used to derive the shrinkage prior. Deliberately NOT the mean of the
+    per-row rates: that weights an hour with five sessions the same as an hour
+    with four hundred, which is the same error this whole section exists to
+    prevent.
+    """
+    total_trials = float(trials.sum())
+    if total_trials <= 0:
+        return 0.0
+    return float(successes.sum()) / total_trials
+
+
+def exposure_confidence(trials: float, floor: float, full: float) -> float:
+    """0-1 confidence from exposure alone, for §19.3's confidence definition.
+
+    0 at or below `floor` (where §19 says the asset is not scored at all),
+    1 at or above `full`, linear between. Kept separate from
+    ai/engines/risk.py's compute_confidence(), which answers a different
+    question - how sure are we about the NAMED ISSUE - so that a software
+    asset can carry both: a well-evidenced issue on a thinly-observed cohort
+    is genuinely less certain than the same issue on a large one.
+    """
+    if trials is None or pd.isna(trials) or trials <= floor:
+        return 0.0
+    if trials >= full:
+        return 1.0
+    return float((trials - floor) / (full - floor))
+
+
 def classify_health(score: float) -> str:
     if score >= 90:
         return "HEALTHY"

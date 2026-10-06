@@ -64,6 +64,11 @@ from ai.engines.station_pipeline import (
     run_station_predictive_risk,
     run_station_recommendations,
 )
+from ai.engines.app_pipeline import (
+    run_app_health_and_anomaly_scoring,
+    run_app_predictive_risk,
+    run_app_recommendations,
+)
 from ai.engines.vehicle_health import VEHICLE_HEALTH_CHECKS
 from ai.engines.vehicle_pipeline import (
     run_vehicle_health_and_anomaly_scoring,
@@ -74,6 +79,7 @@ from ai.features.battery_pipeline import compute_and_write_battery_features, run
 from ai.features.charger_pipeline import compute_and_write_charger_features, run_charger_feature_engineering
 from ai.features.pipeline import compute_and_write_features, run_feature_engineering
 from ai.features.station_pipeline import compute_and_write_station_features, run_station_feature_engineering
+from ai.features.app_pipeline import run_app_feature_engineering
 from ai.features.vehicle_pipeline import compute_and_write_vehicle_features, run_vehicle_feature_engineering
 from ai.ingestion.pipeline import run_ingestion
 from ai.ingestion.schemas import CSV_FILES
@@ -232,6 +238,16 @@ def reset_demo(raw_data_dir: Path, processed_data_dir: Path, dataset_name: str |
     run_vehicle_recommendations(processed_data_dir)
     release_memory_to_os()
 
+    # Software assets. Same unconditional-and-no-op contract as the 2W EV block
+    # above (see ai/features/app_pipeline.py): a dataset with no app tables
+    # returns zero counts rather than raising, so every hardware-only dataset
+    # in data/raw_datasets/ resets exactly as it did before.
+    app_feature_result = run_app_feature_engineering(processed_data_dir)
+    app_scoring_result = run_app_health_and_anomaly_scoring(processed_data_dir)
+    app_risk_result = run_app_predictive_risk(processed_data_dir)
+    run_app_recommendations(processed_data_dir)
+    release_memory_to_os()
+
     field_actions_path = processed_data_dir / "field_actions.parquet"
     cleared_field_actions = field_actions_path.exists()
     if cleared_field_actions:
@@ -271,6 +287,21 @@ def reset_demo(raw_data_dir: Path, processed_data_dir: Path, dataset_name: str |
         "vehicle_risk_summary": (
             vehicle_risk_result["risk"]["risk_category"].value_counts().to_dict()
             if vehicle_risk_result.get("risk") is not None
+            else {}
+        ),
+        "app_cohort_count": app_feature_result["cohort_count"],
+        "app_health_summary": (
+            app_scoring_result["health_scores"]["classification"].value_counts().to_dict()
+            if app_scoring_result.get("health_scores") is not None
+            else {}
+        ),
+        # §24: reported separately from the health summary because NOT SCORED is
+        # its own Command Center state - "we cannot see this cohort" is not a
+        # health band, and must never be read as one.
+        "app_not_scored_count": app_scoring_result.get("not_scored_count", 0),
+        "app_risk_summary": (
+            app_risk_result["risk"]["risk_category"].value_counts().to_dict()
+            if app_risk_result.get("risk") is not None and not app_risk_result["risk"].empty
             else {}
         ),
     }

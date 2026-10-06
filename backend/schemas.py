@@ -279,6 +279,17 @@ class DemoResetResponse(BaseModel):
     station_count: int
     station_health_summary: dict[str, int]
     station_risk_summary: dict[str, int]
+    # reset_demo() has returned these since 2W EV shipped, but the response
+    # model never declared them, so FastAPI filtered them out of every reply.
+    # Declared now alongside the software ones rather than left behind.
+    vehicle_count: int = 0
+    vehicle_health_summary: dict[str, int] = {}
+    vehicle_risk_summary: dict[str, int] = {}
+    app_cohort_count: int = 0
+    app_health_summary: dict[str, int] = {}
+    # §24: reported beside the health summary, not inside it.
+    app_not_scored_count: int = 0
+    app_risk_summary: dict[str, int] = {}
 
 
 class DemoInjectRequest(BaseModel):
@@ -556,6 +567,12 @@ class AssetTypeHealthDistribution(BaseModel):
     warning: DistributionBucket
     critical: DistributionBucket
     offline: DistributionBucket
+    # V3.0 addendum §24. Counted in `total` but deliberately outside the three
+    # health bands: a cohort below §19.3's exposure floor is one the platform
+    # cannot see, which is not the same claim as "healthy" and must never
+    # render as one. Defaults to an empty bucket because only the software
+    # asset type can currently be in this state.
+    not_scored: DistributionBucket = DistributionBucket(count=0, percent=0.0)
 
 
 class AssetHealthDistribution(BaseModel):
@@ -570,6 +587,7 @@ class AssetHealthDistribution(BaseModel):
     warning: DistributionBucket
     critical: DistributionBucket
     offline: DistributionBucket
+    not_scored: DistributionBucket = DistributionBucket(count=0, percent=0.0)
     by_asset_type: dict[str, AssetTypeHealthDistribution]
 
 
@@ -649,12 +667,14 @@ class DashboardCommandCenter(BaseModel):
     chargers: ChargersSummary
     batteries: BatteryFleetSummary
     vehicles: "VehicleFleetSummary"
+    apps: "AppFleetSummary"
     asset_health_distribution: AssetHealthDistribution
     ai_risk_summary: AIRiskSummary
     battery_health_trend: list[BatteryHealthTrendPoint]
     top_critical_alerts: list[FleetAlert]
     top_at_risk_batteries: list[BatterySummary]
     top_at_risk_vehicles: list["VehicleSummary"]
+    top_at_risk_apps: list["AppSummary"]
     top_failure_reasons: list[FailureReason]
 
 
@@ -959,6 +979,168 @@ class VehicleFleetSummary(BaseModel):
     average_health_score: float | None = None
     as_of: str | None = None
     battery_warranty: dict[str, int] = {}
+
+
+class AppFleetSummary(BaseModel):
+    """§24's software block on the Command Center. Shaped like
+    VehicleFleetSummary so the dashboard can render asset types side by side,
+    plus the figures that only mean something for a software asset."""
+
+    total: int
+    healthy: int
+    watch: int
+    at_risk: int
+    critical: int
+    # §19.3 / §24 - cohorts below the exposure floor. Its own number, never
+    # folded into `healthy`.
+    not_scored: int
+    high_risk_count: int
+    predicted_failure_count: int
+    average_health_score: float | None = None
+    as_of: str | None = None
+    # §9.2's observability asymmetry made visible: an iOS cohort reports less
+    # than an Android one, and the split is what tells a reader how much of the
+    # fleet that applies to.
+    by_platform: dict[str, int] = {}
+    total_installs: int = 0
+    # §20 - named risks pinned to a specific release: a cohort with both an
+    # identified issue and a release that changed inside the scoring window.
+    # Not the count of cohorts that merely took the new build.
+    release_attributed: int = 0
+
+
+class AppSummary(BaseModel):
+    """One row of a software cohort list, or of §25's cross-asset risk table.
+
+    Carries the common asset model's registry block - so a cohort row and a QIS
+    row line up in one table - plus the derived scores and the four fields that
+    only exist for a software asset:
+
+      `window_sessions` / `exposure_confidence` - §19.3. A health score computed
+      from 900 sessions and one computed from 90,000 are not the same claim, and
+      the exposure has to travel beside the score rather than behind a drill-down.
+      `attributed_version` - §20, the release this risk is pinned to.
+      `affected_station_ids` - §23, semicolon-separated; correlation, not cause.
+    """
+
+    asset_id: str
+    asset_type: str | None = None
+    asset_sub_type: str | None = None
+    app_id: str | None = None
+    platform: str | None = None
+    os_major: float | None = None
+    device_class: str | None = None
+    manufacturer: str | None = None
+    model: str | None = None
+    install_count: float | None = None
+    # The cohort's current release (see build_app_cohort_assets()).
+    firmware_version: str | None = None
+    location: str | None = None
+    status: str | None = None
+    operational_status: str | None = None
+    last_seen: str | None = None
+    health_score: float | None = None
+    health_classification: str | None = None  # ... | NOT_SCORED (§19.3)
+    window_sessions: float | None = None
+    exposure_confidence: float | None = None
+    anomaly_score: float | None = None
+    anomaly_severity: str | None = None
+    risk_score: float | None = None
+    risk_category: str | None = None
+    priority: str | None = None
+    likely_issue: str | None = None
+    likely_issue_code: str | None = None
+    scenario_id: str | None = None  # APP-01 .. APP-05
+    confidence: float | None = None
+    confidence_band: str | None = None
+    prediction_window: str | None = None
+    attributed_version: str | None = None
+    affected_station_ids: str | None = None
+    top_exit_screen: str | None = None
+    top_exit_reason: str | None = None
+    scored_at: str | None = None
+
+
+class AppDimensionScores(BaseModel):
+    """§17's six health dimensions. A dimension is null where the platform
+    cannot supply its metrics at all (§9.2) - not zero, which would read as a
+    failing score rather than an unobservable one."""
+
+    stability: float | None = None
+    performance: float | None = None
+    resources: float | None = None
+    network: float | None = None
+    peripheral: float | None = None
+    operational: float | None = None
+
+
+class AppExitBreakdown(BaseModel):
+    """§8's labelled terminations for one cohort over the scoring window.
+    `by_reason` is keyed on the normalised cross-platform enum, so Android and
+    iOS rows are comparable."""
+
+    total: int
+    window_days: int
+    by_reason: dict[str, int] = {}
+    by_screen: dict[str, int] = {}
+    foreground_share: float | None = None
+
+
+class AppDetail(AppSummary):
+    """§26/§27's software Asset 360."""
+
+    dimension_scores: AppDimensionScores | None = None
+    contributing_signals: list[str] = []
+    detected_signals: list[str] = []
+    sla: str | None = None
+    business_impact: str | None = None
+    # §22 - the action class and the team that owns it.
+    action_class: str | None = None
+    owner: str | None = None
+    recommended_action: str | None = None
+    suggested_checks: list[str] = []
+    risk_note: str | None = None
+    exit_breakdown: AppExitBreakdown | None = None
+    telemetry_profile: list[str] = []
+
+
+class AppTrendPoint(BaseModel):
+    """One day of §27's trend panel. Served from the daily features the engines
+    actually scored, so the chart and the score agree."""
+
+    date: str | None = None
+    sessions: float | None = None
+    crash_rate: float | None = None
+    anr_rate: float | None = None
+    oom_rate: float | None = None
+    background_termination_rate: float | None = None
+    cold_start_p95_ms: float | None = None
+    main_thread_block_p95_ms: float | None = None
+    frozen_frame_rate: float | None = None
+    peak_rss_mb_p95: float | None = None
+    thermal_throttled_share: float | None = None
+    api_error_rate: float | None = None
+    api_latency_p95_ms: float | None = None
+    ble_connect_success_rate: float | None = None
+    ble_gatt_error_rate: float | None = None
+    swap_flow_completion_rate: float | None = None
+    memory_pressure_critical_share: float | None = None
+
+
+class AppLinkage(BaseModel):
+    """§23's cross-asset view from the software side - the stations this
+    cohort's Bluetooth failures were touching, with each station's own score.
+
+    `correlation_note` is part of the payload rather than a UI string on
+    purpose: §23 forbids presenting this as proven causation, and a caveat that
+    lives in one client is a caveat the next client does not have."""
+
+    asset_id: str
+    likely_issue: str | None = None
+    scenario_id: str | None = None
+    affected_station_ids: list[str] = []
+    stations: list[dict[str, Any]] = []
+    correlation_note: str
 
 
 class VehicleClassProfile(BaseModel):

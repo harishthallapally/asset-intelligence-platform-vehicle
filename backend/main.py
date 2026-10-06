@@ -21,6 +21,7 @@ from ai.demo.orchestration import run_live_update_cycle
 from ai.memory_utils import release_memory_to_os
 from backend.config import settings
 from backend.routers import (
+    apps,
     assets,
     batteries,
     chargers,
@@ -151,6 +152,7 @@ app.add_middleware(
 app.include_router(assets.router)
 app.include_router(batteries.router)
 app.include_router(vehicles.router)
+app.include_router(apps.router)
 app.include_router(stations.router)
 app.include_router(chargers.router)
 app.include_router(operations.router)

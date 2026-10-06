@@ -71,6 +71,53 @@ _UNITS: dict[str, tuple[str, int, bool]] = {
     "swap_count": ("", 0, False),
     "door_event_count": ("", 0, False),
     "reading_count": ("", 0, False),
+    # --- software asset (V3.0 addendum) ---------------------------------------
+    # Failure rates are per-session fractions in the 1e-4..1e-2 range, so the
+    # default 1 decimal rendered every one of them as "from 0.0 to 0.0" - a
+    # sentence that carried the direction and threw away the magnitude, which is
+    # the whole point of enriching the label. Rendered as percentages with two
+    # decimals instead: a crash rate moving 0.22% -> 0.96% is legible, and
+    # three-nines figures like crash-free sessions still resolve.
+    "crash_rate": ("%", 2, True),
+    "anr_rate": ("%", 2, True),
+    "oom_rate": ("%", 2, True),
+    "watchdog_rate": ("%", 2, True),
+    "cpu_limit_rate": ("%", 2, True),
+    "background_termination_rate": ("%", 2, True),
+    "handled_exception_rate": ("%", 2, True),
+    "frozen_frame_rate": ("%", 2, True),
+    "slow_frame_rate": ("%", 2, True),
+    "api_error_rate": ("%", 2, True),
+    "api_timeout_rate": ("%", 2, True),
+    "retry_rate": ("%", 2, True),
+    "ble_gatt_error_rate": ("%", 2, True),
+    "ble_disconnect_rate": ("%", 2, True),
+    "permission_denied_rate": ("%", 2, True),
+    "force_quit_rate": ("%", 2, True),
+    # Shares that sit in the percent range already read fine at 0 decimals.
+    "ble_connect_success_rate": ("%", 1, True),
+    "swap_flow_completion_rate": ("%", 1, True),
+    "offline_session_share": ("%", 0, True),
+    "thermal_throttled_share": ("%", 0, True),
+    "memory_pressure_critical_share": ("%", 0, True),
+    "background_restricted_share": ("%", 0, True),
+    "low_power_mode_share": ("%", 0, True),
+    # durations and sizes
+    "cold_start_p50_ms": (" ms", 0, False),
+    "cold_start_p95_ms": (" ms", 0, False),
+    "warm_start_p95_ms": (" ms", 0, False),
+    "main_thread_block_p95_ms": (" ms", 0, False),
+    "api_latency_p95_ms": (" ms", 0, False),
+    "ble_scan_to_connect_p95_ms": (" ms", 0, False),
+    "location_fix_p95_ms": (" ms", 0, False),
+    "hang_seconds_per_session": (" s", 2, False),
+    "session_length_p50_s": (" s", 0, False),
+    "peak_rss_mb_p95": (" MB", 0, False),
+    "avg_rss_mb": (" MB", 0, False),
+    "device_available_mem_mb_p50": (" MB", 0, False),
+    "cpu_seconds_per_session": (" s", 2, False),
+    "energy_mah_per_hour": (" mAh/h", 1, False),
+    "location_accuracy_m_p50": (" m", 1, False),
 }
 
 # Words a signal label / sentence can end its subject with. Stripped to recover

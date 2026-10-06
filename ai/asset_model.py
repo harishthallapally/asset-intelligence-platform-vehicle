@@ -35,6 +35,10 @@ import pandas as pd
 # would sit under a shared EV family.
 ASSET_TYPE_QIS = "QIS"
 ASSET_TYPE_2W_EV = "2W_EV"
+# Software asset (V3.0 addendum §6). Its sub-type is the platform, so the
+# Command Center filter can offer "Software" and then narrow to Android or iOS
+# without the filter knowing anything about cohorts.
+ASSET_TYPE_APP_MOBILE = "APP_MOBILE"
 
 SUB_TYPE_QIS_DOCK = "QIS_DOCK"
 SUB_TYPE_2W = "2W"
@@ -98,7 +102,20 @@ VEHICLE_EXTENSION_COLUMNS: list[str] = [
 # Fixed order for the concatenated registry. Declared once, here, rather than
 # derived from whichever frames happen to be present - see
 # concat_asset_frames() for why that distinction matters.
-ALL_EXTENSION_COLUMNS: list[str] = QIS_EXTENSION_COLUMNS + VEHICLE_EXTENSION_COLUMNS
+# A software cohort (V3.0 addendum §5.1). These five are what identify the
+# population rather than the application: the same app on Android 14 low-RAM
+# devices is a different asset from the same app on iOS 18.
+APP_EXTENSION_COLUMNS: list[str] = [
+    "app_id",
+    "platform",
+    "os_major",
+    "device_class",
+    "install_count",
+]
+
+ALL_EXTENSION_COLUMNS: list[str] = (
+    QIS_EXTENSION_COLUMNS + VEHICLE_EXTENSION_COLUMNS + APP_EXTENSION_COLUMNS
+)
 
 
 def order_asset_columns(df: pd.DataFrame, extension_columns: list[str] | None = None) -> pd.DataFrame:

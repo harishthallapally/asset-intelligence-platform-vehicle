@@ -22,6 +22,23 @@
     "silently zeroing out a dimension. Keys beginning with '_' are ignored."
   ],
   "asset_models": {
+    "APP_MOBILE": {
+      "_note": "Software asset - V3.0 addendum §17. Both platforms share the same six dimensions and the same weights so cross-platform and cross-asset ranking stays meaningful; where a platform cannot supply a metric (§9.2) the dimension's MEMBERSHIP is reduced and the shortfall is carried by confidence, never by scoring the dimension healthy.",
+      "label": "Mobile Application",
+      "active": true,
+      "asset_type": "APP_MOBILE",
+      "health": {
+        "weights": {
+          "stability": 0.30,
+          "performance": 0.20,
+          "resources": 0.15,
+          "network": 0.15,
+          "peripheral": 0.10,
+          "operational": 0.10
+        }
+      }
+    },
+
     "2W_EV": {
       "label": "2W EV",
       "active": true,

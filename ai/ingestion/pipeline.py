@@ -7,7 +7,9 @@ from pathlib import Path
 import pandas as pd
 
 from ai.asset_model import (
+    APP_EXTENSION_COLUMNS,
     ASSET_TYPE_2W_EV,
+    ASSET_TYPE_APP_MOBILE,
     ASSET_TYPE_QIS,
     QIS_EXTENSION_COLUMNS,
     SUB_TYPE_QIS_DOCK,
@@ -198,6 +200,84 @@ def build_vehicle_master(
     return order_asset_columns(vehicles, VEHICLE_EXTENSION_COLUMNS)
 
 
+def build_app_cohort_assets(
+    app_cohort_master: pd.DataFrame,
+    app_telemetry: pd.DataFrame | None = None,
+) -> pd.DataFrame:
+    """Build the software slice of the asset registry, in the same common asset
+    model shape the QIS and 2W EV builders produce (§6).
+
+    Two mappings are worth stating, because neither is obvious:
+
+    `firmware_version` carries the cohort's CURRENT app_version. The common
+    model already defines that column as "the firmware / software release the
+    asset is currently running", and a release is exactly what a software asset
+    runs - so putting the app version there means the platform's existing
+    version-risk rollup (backend/repository.py) can correlate a failure pattern
+    with a release for software with no new machinery at all. That rollup is
+    precisely the "ten scattered failures are one bad rollout" view §20's
+    attributed_version exists to support, so the reuse is the point rather than
+    a coincidence. It is a deliberate refinement of §6, which assigned the
+    version to `operational_state` before the common model's own
+    firmware_version field was taken into account; carrying it in both would be
+    redundant.
+
+    `operational_status` therefore carries the live state instead - whether the
+    cohort is still reporting - which is what every other asset type's
+    operational_status means and what the §6 column was reaching for.
+
+    latitude/longitude stay null, as §6 requires: a cohort has a region, not a
+    position. The columns exist so the registry keeps one shape across types.
+    """
+    cohorts = app_cohort_master.copy()
+    cohorts["asset_id"] = cohorts["asset_id"].astype(str)
+    cohorts["asset_type"] = ASSET_TYPE_APP_MOBILE
+    cohorts["asset_sub_type"] = cohorts["platform"]
+    # §6: the cohort's region IS its location. There is nothing finer to give.
+    cohorts["location"] = cohorts.get("region")
+    cohorts["latitude"] = None
+    cohorts["longitude"] = None
+    # A cohort is not manufactured and carries no warranty. Null rather than a
+    # synthesized date - unlike a dock, where a plausible lifecycle is useful,
+    # inventing a manufacture date for a population of installs would be
+    # inventing a fact about nothing.
+    cohorts["manufacture_date"] = None
+    cohorts["warranty_months"] = None
+
+    latest = _latest_app_telemetry(app_telemetry)
+    cohorts["firmware_version"] = cohorts["asset_id"].map(latest["app_version"])
+    cohorts["last_seen"] = cohorts["asset_id"].map(latest["last_seen"])
+    # A cohort with no telemetry has no live state to report, and saying ACTIVE
+    # on no evidence is the same mistake the vehicle builder avoids.
+    cohorts["operational_status"] = cohorts["asset_id"].map(latest["reporting_state"])
+
+    return order_asset_columns(cohorts, APP_EXTENSION_COLUMNS)
+
+
+def _latest_app_telemetry(app_telemetry: pd.DataFrame | None) -> dict[str, pd.Series]:
+    """Per-cohort latest rollup facts for the registry."""
+    empty = pd.Series(dtype=object)
+    if app_telemetry is None or app_telemetry.empty:
+        return {"app_version": empty, "last_seen": empty, "reporting_state": empty}
+
+    ordered = app_telemetry.sort_values("timestamp")
+    grouped = ordered.groupby("asset_id", observed=True)
+    last_seen = grouped["timestamp"].max()
+    app_version = grouped["app_version"].last().astype(str)
+    # REPORTING / SILENT against the feed's own end, not wall-clock time: the
+    # demo dataset is fixed in time, so comparing to now() would mark the whole
+    # fleet silent the day after it was generated.
+    feed_end = last_seen.max()
+    reporting_state = last_seen.map(
+        lambda ts: "REPORTING" if (feed_end - ts) <= pd.Timedelta(days=1) else "SILENT"
+    )
+    return {
+        "app_version": app_version,
+        "last_seen": last_seen,
+        "reporting_state": reporting_state,
+    }
+
+
 def _latest_vehicle_telemetry(vehicle_telemetry: pd.DataFrame | None) -> dict[str, pd.Series]:
     """Per vehicle: its most recent telemetry timestamp and the vehicle_status
     reported at that timestamp. Empty Series when the dataset carries no
@@ -276,6 +356,18 @@ OPTIONAL_DERIVED_TABLES: dict[str, list[str]] = {
         "vehicle_predictive_risk",
         "vehicle_recommendations",
     ],
+    "app_cohort_master": [
+        "app_cohort_master",
+        "app_telemetry",
+        "app_exit_events",
+        "app_daily_features",
+        "app_baselines",
+        "app_scoring_features",
+        "app_health_scores",
+        "app_anomaly_scores",
+        "app_predictive_risk",
+        "app_recommendations",
+    ],
 }
 
 
@@ -311,6 +403,10 @@ def run_ingestion(raw_data_dir: Path, processed_data_dir: Path) -> dict:
     if "vehicle_master" in tables:
         asset_frames.append(
             build_vehicle_master(tables["vehicle_master"], tables.get("vehicle_telemetry"))
+        )
+    if "app_cohort_master" in tables:
+        asset_frames.append(
+            build_app_cohort_assets(tables["app_cohort_master"], tables.get("app_telemetry"))
         )
     asset_master = concat_asset_frames(asset_frames)
     tables["asset_master"] = asset_master
