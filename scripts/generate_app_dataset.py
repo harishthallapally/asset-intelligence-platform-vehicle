@@ -118,21 +118,33 @@ BUILD_NUMBERS = {RELEASE_STABLE: 41107, RELEASE_BAD: 41203}
 ROLLOUT_DAYS_BEFORE_END = 8
 ROLLOUT_CEILING = 0.92      # staged rollouts do not reach 100% inside the window
 
-# Device brands are deliberately synthetic, exactly as scripts/
-# generate_vehicle_dataset.py keeps "OEM-A/B/C" rather than naming real
-# manufacturers. §9.3's aggressive background-termination behaviour is a real
-# and well-documented phenomenon in this market, but this is generated data and
-# must not read as a measurement of any named company's software.
+# Real manufacturers, with shares roughly tracking the Indian Android market.
+# A cohort label is an identity, not a claim: this is what Google Play Vitals
+# shows a real team, so anonymising it only makes the view harder to read.
+#
+# The one thing that IS a claim lives below. §9.3's aggressive background
+# termination is a real, publicly documented phenomenon in this market, but the
+# multiplier here is invented for a synthetic dataset - so it is deliberately
+# NOT attached to any named company. It sits on the unattributed OTHER bucket,
+# which keeps the device-policy story (rank by manufacturer, recommend a
+# battery-optimisation exemption) working end to end without putting a
+# fabricated failure rate against a real brand in client-facing output.
 ANDROID_BRANDS = {
-    "BRAND-A": 0.24, "BRAND-B": 0.19, "BRAND-C": 0.16,
-    "BRAND-D": 0.14, "BRAND-E": 0.11, "BRAND-F": 0.09, "MIXED": 0.07,
+    "Xiaomi": 0.21, "Samsung": 0.19, "vivo": 0.17,
+    "OPPO": 0.13, "realme": 0.12, "Motorola": 0.08, "OTHER": 0.10,
 }
-IOS_BRAND = "BRAND-I"
-# The brand whose background process management is aggressive (§9.3). Its
-# cohorts carry an elevated background-restriction and system-termination rate
-# regardless of which degradation profile they also carry - so the platform can
-# rank by it and reach a DEVICE_POLICY recommendation rather than a code fix.
-AGGRESSIVE_BRAND = "BRAND-C"
+IOS_BRAND = "Apple"
+
+# Short codes for the cohort id, so an asset_id stays scannable
+# (APP-AND-14-LOWRAM-XI rather than APP-AND-14-LOWRAM-Xiaomi).
+BRAND_CODE = {
+    "Xiaomi": "XI", "Samsung": "SA", "vivo": "VI",
+    "OPPO": "OP", "realme": "RE", "Motorola": "MO", "Apple": "AP",
+}
+# Too mixed to attribute to one vendor, so it carries no brand in its id.
+UNPINNED_BRAND = "OTHER"
+
+AGGRESSIVE_BRAND = UNPINNED_BRAND
 AGGRESSIVE_BRAND_MULTIPLIER = 3.4
 
 PLATFORM_SHARE = {"ANDROID": 0.78, "IOS": 0.22}
@@ -304,8 +316,8 @@ def build_cohort_registry(
                     if installs < 8:
                         continue
                     # A brand-pinned cohort carries the brand in its id; a
-                    # cohort too mixed to attribute to one brand does not.
-                    suffix = "" if brand == "MIXED" else f"-{brand.split('-')[-1]}"
+                    # cohort too mixed to attribute to one vendor does not.
+                    suffix = "" if brand == UNPINNED_BRAND else f"-{BRAND_CODE[brand]}"
                     candidates.append({
                         "asset_id": f"APP-{plat_code}-{os_major}-{device_class}{suffix}",
                         "platform": platform,
@@ -405,10 +417,29 @@ def _assign_profiles(selected: list[dict], rng: np.random.Generator) -> list[str
     # platform missing it.
     eligible = [i for i, c in enumerate(selected) if not c["_is_new_os"]]
 
-    def take(pool: list[int], k: int) -> list[int]:
-        pool = [i for i in pool if profiles[i] == "normal"]
-        rng.shuffle(pool)
-        picked = pool[:k]
+    def take(tiers: list[list[int]], k: int) -> list[int]:
+        """Pick k cohorts, exhausting each preference tier before the next.
+
+        Takes a LIST OF TIERS rather than one concatenated pool. The first
+        version concatenated them and then shuffled, which destroyed the very
+        preference it was built to express: a device_pressure scenario meant for
+        the aggressive-termination bucket's low-RAM cohorts was drawn uniformly
+        from every low-RAM cohort instead, and landed on named manufacturers
+        that the trait does not belong to. Shuffling happens WITHIN a tier, so
+        the choice inside a tier stays arbitrary while the ordering between
+        tiers is respected."""
+        picked: list[int] = []
+        taken: set[int] = set()
+        for tier in tiers:
+            if len(picked) >= k:
+                break
+            candidates = [i for i in tier if profiles[i] == "normal" and i not in taken]
+            rng.shuffle(candidates)
+            for i in candidates:
+                if len(picked) >= k:
+                    break
+                picked.append(i)
+                taken.add(i)
         return picked
 
     lowram = [i for i in eligible if selected[i]["device_class"] == "LOWRAM"]
@@ -417,17 +448,17 @@ def _assign_profiles(selected: list[dict], rng: np.random.Generator) -> list[str
 
     # APP-05 concentrates on the aggressive-termination brand's low-RAM devices
     # (§9.3), falling back to any low-RAM cohort if that brand has too few.
-    for idx in take([i for i in aggressive if i in lowram] + lowram, counts["device_pressure"]):
+    for idx in take([[i for i in aggressive if i in lowram], aggressive, lowram], counts["device_pressure"]):
         profiles[idx] = "device_pressure"
     # APP-01 hits the memory ceiling soonest on low-RAM devices (§12).
-    for idx in take(lowram + eligible, counts["memory_oom"]):
+    for idx in take([lowram, eligible], counts["memory_oom"]):
         profiles[idx] = "memory_oom"
     # APP-02 is Android-primary: iOS has no ANR concept (§8).
-    for idx in take(android, counts["anr_blocking"]):
+    for idx in take([android], counts["anr_blocking"]):
         profiles[idx] = "anr_blocking"
-    for idx in take(eligible, counts["ble_degradation"]):
+    for idx in take([eligible], counts["ble_degradation"]):
         profiles[idx] = "ble_degradation"
-    for idx in take(eligible, counts["api_degradation"]):
+    for idx in take([eligible], counts["api_degradation"]):
         profiles[idx] = "api_degradation"
     return profiles
 
