@@ -98,7 +98,7 @@ TOTAL_INSTALLS = 60_000     # fleet-wide install base the cohorts divide up
 SESSIONS_PER_INSTALL_DAY = 2.2
 SEED = 42
 
-APP_ID = "com.asset.intelligence"
+APP_ID = "com.circumcircle.assetintelligence"
 
 # §19.3's exposure floor. Cohorts below this in a detection window are NOT
 # SCORED - a state the dashboard must show distinctly from HEALTHY (§24), which
