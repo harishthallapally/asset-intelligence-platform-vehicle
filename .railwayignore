@@ -1,0 +1,24 @@
+# What `railway up` must NOT upload. Mirrors .dockerignore - the CLI uploads
+# the working directory rather than a git archive, so without this it indexes
+# the local virtualenv (306MB), the git history (344MB) and the full-size dev
+# dataset (416MB) as well as the app, and the upload times out before the
+# build ever starts.
+.venv
+.git
+.claude
+__pycache__
+*.pyc
+.DS_Store
+.env
+
+# Rebuilt at image-build time by scripts/bootstrap.py.
+data/processed
+
+# Full-size local dev dataset - OOM-killed a 1GB container even after the
+# ai/ingestion CSV_DTYPES memory fix. data/raw_datasets/multi_station_cloud is
+# what ships instead; see .dockerignore for the full note.
+data/raw_datasets/multi_station
+
+docs
+*.docx
+~$*
