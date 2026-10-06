@@ -20,6 +20,12 @@ class AssetSummary(BaseModel):
     """
 
     asset_id: str
+    # The pack currently in this dock, and its charge. A dock is a location
+    # that holds a charge rather than a thing that has one, so these are null
+    # when the bay is empty - a real state, not missing data.
+    current_battery_id: str | None = None
+    soc_percent: float | None = None
+    soc_status: str | None = None  # READY | USABLE | LOW | CRITICAL
     asset_type: str | None = None
     asset_sub_type: str | None = None
     manufacturer: str | None = None
@@ -89,6 +95,10 @@ class BatterySummary(BaseModel):
     currently plugged into. See ai/features/battery_engineering.py."""
 
     battery_id: str
+    # State of charge. Operational state, never a health input - a pack at 15%
+    # is discharged, not degraded (see backend/repository.py's SOC section).
+    soc_percent: float | None = None
+    soc_status: str | None = None  # READY | USABLE | LOW | CRITICAL
     firmware_version: str | None = None
     manufacture_date: str | None = None
     warranty_months: float | None = None
@@ -475,6 +485,12 @@ class StationScoreSummary(BaseModel):
 
     station_id: str
     location: str | None = None  # "City, State" - see ai/reference.py
+    # Charge position on site. A station can be in perfect health and still
+    # have nothing charged to hand out, which no health score can say.
+    batteries_on_site: int | None = None
+    batteries_ready: int | None = None
+    average_soc_percent: float | None = None
+    min_soc_percent: float | None = None
     health_score: float | None = None
     health_classification: str | None = None
     anomaly_score: float | None = None
@@ -525,6 +541,15 @@ class BatteryFleetSummary(BaseModel):
     absent - no maintenance-schedule data source exists yet (see
     high_risk_count/predicted_failure_count docstring in repository.py)."""
 
+    # Charge position of the fleet. `ready_count` is the actionable one: how
+    # many units are at or above the swap-ready threshold right now. SOC never
+    # feeds a health score - see backend/repository.py's SOC section.
+    average_soc_percent: float | None = None
+    min_soc_percent: float | None = None
+    ready_count: int = 0
+    low_count: int = 0
+    critical_count: int = 0
+    unknown_soc_count: int = 0
     overall_health_score: float | None = None
     overall_health_classification: str | None = None
     total: int
@@ -841,6 +866,10 @@ class VehicleSummary(BaseModel):
     required risk output."""
 
     asset_id: str
+    # State of charge. Operational state, never a health input - a pack at 15%
+    # is discharged, not degraded (see backend/repository.py's SOC section).
+    battery_soc: float | None = None
+    soc_status: str | None = None  # READY | USABLE | LOW | CRITICAL
     asset_type: str | None = None
     asset_sub_type: str | None = None
     manufacturer: str | None = None
@@ -970,6 +999,15 @@ class VehicleTelemetryPoint(BaseModel):
 
 
 class VehicleFleetSummary(BaseModel):
+    # Charge position of the fleet. `ready_count` is the actionable one: how
+    # many units are at or above the swap-ready threshold right now. SOC never
+    # feeds a health score - see backend/repository.py's SOC section.
+    average_soc_percent: float | None = None
+    min_soc_percent: float | None = None
+    ready_count: int = 0
+    low_count: int = 0
+    critical_count: int = 0
+    unknown_soc_count: int = 0
     total: int
     healthy: int
     watch: int

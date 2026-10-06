@@ -78,6 +78,10 @@ IMPACT_ORDER = {"High": 0, "Medium": 1, "Low": 2}
 # second key. `station_id` stays in the list as a QIS extension column: it is
 # null for every non-QIS asset and no generic consumer may rely on it.
 ASSET_SUMMARY_COLUMNS = [
+    # Charge of the pack currently in this dock - see get_asset_overview().
+    "current_battery_id",
+    "soc_percent",
+    "soc_status",
     "asset_id",
     "asset_type",
     "asset_sub_type",
@@ -384,6 +388,23 @@ def get_asset_overview() -> pd.DataFrame:
     warranty = _asset_warranty_frame()
     if not warranty.empty:
         df = df.merge(warranty[["warranty_status"]], left_on="asset_id", right_index=True, how="left")
+
+    # The dock's own SOC is the charge of whatever pack is sitting in it right
+    # now, joined on (station, dock) rather than on the asset_id - a battery
+    # moves between docks, so the dock is a LOCATION holding a charge, not a
+    # thing that has one. Null where the bay is empty, which is a real and
+    # meaningful state rather than missing data.
+    occupancy = _latest_dock_occupancy()
+    if not occupancy.empty and {"station_id", "dock_id"} <= set(df.columns):
+        df = df.merge(
+            occupancy[["station_id", "dock_id", "battery_id", "soc_percent"]].rename(
+                columns={"battery_id": "current_battery_id"}
+            ),
+            on=["station_id", "dock_id"],
+            how="left",
+            validate="one_to_one",
+        )
+        df["soc_status"] = df["soc_percent"].map(classify_soc)
     return df
 
 
@@ -871,7 +892,144 @@ def get_copilot_context(question: str, asset_ids: list[str] | None) -> dict:
 # no-caching design as everything else in this module.
 # ---------------------------------------------------------------------------
 
+# ===========================================================================
+# State of charge (SOC).
+#
+# SOC IS OPERATIONAL STATE, NOT HEALTH, and nothing in this section feeds a
+# scoring engine. A pack at 15% is not degraded, it is discharged - it will read
+# 100% again in an hour. SOH is the health signal and already feeds
+# ai/engines/battery_health.py. Scoring SOC would mark a correctly-operating
+# swap network unhealthy every evening, because its batteries are supposed to
+# spend the day moving between full and empty. The bands below therefore exist
+# to answer operational questions - "how many packs can I swap right now", "which
+# vehicles need charging" - and deliberately never reach a health score.
+#
+# Every function here reads the LATEST reading per unit rather than a daily
+# mean, because SOC is a point-in-time quantity: an average SOC over a day is
+# not a state anything was ever in.
+# ===========================================================================
+
+# At or above this a pack is swap-ready. Matches charging_target_soc_percent in
+# the charger feed, which is what a station actually charges toward.
+SOC_READY_PERCENT = 90.0
+# Below this a vehicle needs charging soon; below SOC_CRITICAL it is close to
+# stranding. Distinct from ai/features/vehicle_engineering.py's
+# DEEP_DISCHARGE_SOC (15.0), which counts a HABIT worth flagging to an operator
+# rather than describing a current state.
+SOC_LOW_PERCENT = 20.0
+SOC_CRITICAL_PERCENT = 10.0
+
+
+def classify_soc(soc: float | None) -> str | None:
+    """READY / USABLE / LOW / CRITICAL, or None when there is no reading.
+
+    None rather than a band for a missing value: a battery nobody has heard
+    from has an unknown charge, which is not the same as an empty one."""
+    if soc is None or pd.isna(soc):
+        return None
+    soc = float(soc)
+    if soc >= SOC_READY_PERCENT:
+        return "READY"
+    if soc >= SOC_LOW_PERCENT:
+        return "USABLE"
+    if soc >= SOC_CRITICAL_PERCENT:
+        return "LOW"
+    return "CRITICAL"
+
+
+def _soc_stats(values: "pd.Series") -> dict:
+    """Fleet-level SOC rollup. Counts are over units that actually reported."""
+    v = pd.to_numeric(values, errors="coerce").dropna()
+    if v.empty:
+        return {
+            "average_soc_percent": None, "min_soc_percent": None,
+            "ready_count": 0, "low_count": 0, "critical_count": 0, "unknown_soc_count": int(len(values)),
+        }
+    return {
+        "average_soc_percent": round(float(v.mean()), 1),
+        "min_soc_percent": round(float(v.min()), 1),
+        "ready_count": int((v >= SOC_READY_PERCENT).sum()),
+        "low_count": int((v < SOC_LOW_PERCENT).sum()),
+        "critical_count": int((v < SOC_CRITICAL_PERCENT).sum()),
+        "unknown_soc_count": int(len(values) - len(v)),
+    }
+
+
+def _latest_battery_reading() -> "pd.DataFrame":
+    """One row per battery: its most recent SOC, with the station and dock it
+    was last seen on. Empty frame when the dataset carries no battery data."""
+    data = _safe_load("battery_data")
+    if data.empty or "soc_percent" not in data.columns:
+        return pd.DataFrame(columns=["battery_id", "soc_percent", "station_id", "dock_id"])
+    cols = [c for c in ("battery_id", "timestamp", "soc_percent", "station_id", "dock_id")
+            if c in data.columns]
+    df = data[cols].dropna(subset=["timestamp"])
+    if df.empty:
+        return pd.DataFrame(columns=["battery_id", "soc_percent", "station_id", "dock_id"])
+    return df.loc[df.groupby("battery_id")["timestamp"].idxmax()].reset_index(drop=True)
+
+
+def _latest_dock_occupancy() -> "pd.DataFrame":
+    """One row per (station, dock): the pack most recently seen in that bay.
+
+    Deliberately NOT derived from _latest_battery_reading(). That returns the
+    last sighting of each BATTERY, and a battery that left a dock weeks ago
+    still carries that dock as its last known position - so joining it to the
+    dock registry matches many batteries onto one bay and multiplies the asset
+    list (measured: 390 docks became 3,130 rows). The question a dock asks is
+    the other way round: of everything ever seen in this bay, what was seen
+    last."""
+    data = _safe_load("battery_data")
+    needed = {"station_id", "dock_id", "battery_id", "timestamp", "soc_percent"}
+    if data.empty or not needed <= set(data.columns):
+        return pd.DataFrame(columns=sorted(needed))
+    df = data[sorted(needed)].dropna(subset=["timestamp", "station_id", "dock_id"])
+    if df.empty:
+        return pd.DataFrame(columns=sorted(needed))
+    return df.loc[df.groupby(["station_id", "dock_id"])["timestamp"].idxmax()].reset_index(drop=True)
+
+
+def _latest_vehicle_soc() -> "pd.Series":
+    """asset_id -> most recent battery_soc (%). Mirrors
+    _latest_vehicle_odometer(); see that function for the idxmax pattern."""
+    telemetry = _safe_load("vehicle_telemetry")
+    if telemetry.empty or "battery_soc" not in telemetry.columns:
+        return pd.Series(dtype=float)
+    df = telemetry[["asset_id", "timestamp", "battery_soc"]].dropna(subset=["timestamp"])
+    if df.empty:
+        return pd.Series(dtype=float)
+    return df.loc[df.groupby("asset_id")["timestamp"].idxmax()].set_index("asset_id")["battery_soc"]
+
+
+def get_station_soc_summary() -> "pd.DataFrame":
+    """Per-station battery charge position: how many packs are on site and how
+    many of them a rider could actually swap into right now.
+
+    This is the operationally meaningful SOC view for a swap station, and it is
+    not derivable from the station's health score - a station can be in perfect
+    health and still have nothing charged to give out."""
+    latest = _latest_battery_reading()
+    if latest.empty or "station_id" not in latest.columns:
+        return pd.DataFrame(columns=["station_id", "batteries_on_site", "batteries_ready",
+                                     "average_soc_percent", "min_soc_percent"])
+    rows = []
+    for station_id, group in latest.groupby("station_id", observed=True):
+        stats = _soc_stats(group["soc_percent"])
+        rows.append({
+            "station_id": station_id,
+            "batteries_on_site": int(len(group)),
+            "batteries_ready": stats["ready_count"],
+            "average_soc_percent": stats["average_soc_percent"],
+            "min_soc_percent": stats["min_soc_percent"],
+        })
+    return pd.DataFrame(rows)
+
+
 BATTERY_SUMMARY_COLUMNS = [
+    # SOC is a point-in-time state, joined from the latest reading rather than
+    # scored - see the State of charge section above.
+    "soc_percent",
+    "soc_status",
     "battery_id",
     "firmware_version",
     "manufacture_date",
@@ -930,6 +1088,11 @@ def get_battery_overview() -> pd.DataFrame:
     reg = _unit_registry_frame(df["battery_id"], fw)
     if not reg.empty:
         df = df.merge(reg, left_on="battery_id", right_index=True, how="left")
+
+    latest_soc = _latest_battery_reading()
+    if not latest_soc.empty:
+        df = df.merge(latest_soc[["battery_id", "soc_percent"]], on="battery_id", how="left")
+        df["soc_status"] = df["soc_percent"].map(classify_soc)
 
     return df
 
@@ -1269,6 +1432,13 @@ def get_stations_summary() -> dict:
 STATION_SCORE_COLUMNS = [
     "station_id",
     "location",
+    # Charge position on site - see get_station_soc_summary(). Carried on the
+    # score row because "is this station healthy" and "can this station serve a
+    # rider right now" are different questions with different answers.
+    "batteries_on_site",
+    "batteries_ready",
+    "average_soc_percent",
+    "min_soc_percent",
     "health_score",
     "health_classification",
     "anomaly_score",
@@ -1309,6 +1479,13 @@ def get_station_scores_overview() -> pd.DataFrame:
             on="station_id",
             how="left",
         )
+
+    # A station can be in perfect health and still have nothing charged to give
+    # out, so the charge position travels with the score rather than behind a
+    # separate call.
+    soc = get_station_soc_summary()
+    if not soc.empty:
+        df = df.merge(soc, on="station_id", how="left")
 
     return df
 
@@ -1428,6 +1605,8 @@ def get_battery_fleet_summary() -> dict:
 
     if health.empty:
         return {
+            "average_soc_percent": None, "min_soc_percent": None,
+            "ready_count": 0, "low_count": 0, "critical_count": 0, "unknown_soc_count": 0,
             "overall_health_score": None,
             "overall_health_classification": None,
             "total": 0,
@@ -1444,7 +1623,17 @@ def get_battery_fleet_summary() -> dict:
     counts = health["classification"].value_counts().to_dict()
     risk_counts = risk["risk_category"].value_counts().to_dict() if not risk.empty else {}
 
+    # Charge position of the pack fleet. `ready_count` is the one an operator
+    # acts on: it is how many packs could be swapped out right now, which the
+    # health score cannot tell them.
+    latest = _latest_battery_reading()
+    soc = _soc_stats(
+        latest.set_index("battery_id")["soc_percent"].reindex(health["battery_id"])
+        if not latest.empty else pd.Series(index=health["battery_id"], dtype=float)
+    )
+
     return {
+        **soc,
         "overall_health_score": overall_score,
         "overall_health_classification": classify_health(overall_score),
         "total": len(health),
@@ -2635,6 +2824,11 @@ def get_station_batteries(station_id: str) -> list[dict]:
 # ===========================================================================
 
 VEHICLE_SUMMARY_COLUMNS = [
+    # Latest reported charge. Present on the LIST as well as the detail panel:
+    # "which vehicles are nearly flat" is a fleet question, and answering it
+    # only inside a per-vehicle drill-down means opening 200 pages to ask it.
+    "battery_soc",
+    "soc_status",
     "asset_id",
     "asset_type",
     "asset_sub_type",
@@ -2910,6 +3104,11 @@ def get_vehicle_overview() -> pd.DataFrame:
             asset_warranty[["warranty_status"]], left_on="asset_id", right_index=True, how="left"
         )
 
+    soc = _latest_vehicle_soc()
+    if not soc.empty:
+        df["battery_soc"] = df["asset_id"].map(soc)
+        df["soc_status"] = df["battery_soc"].map(classify_soc)
+
     return df
 
 
@@ -3132,6 +3331,8 @@ def get_vehicle_fleet_summary() -> dict:
     total = len(overview)
     if total == 0:
         return {
+            "average_soc_percent": None, "min_soc_percent": None,
+            "ready_count": 0, "low_count": 0, "critical_count": 0, "unknown_soc_count": 0,
             "total": 0, "healthy": 0, "watch": 0, "at_risk": 0, "critical": 0, "offline": 0,
             "high_risk_count": 0, "predicted_failure_count": 0, "average_health_score": None,
             "as_of": None,
@@ -3141,6 +3342,9 @@ def get_vehicle_fleet_summary() -> dict:
     classification = overview.get("health_classification", pd.Series(dtype=object))
     risk_category = overview.get("risk_category", pd.Series(dtype=object))
     return {
+        # `low_count` here is "needs charging now", not a fault - see the
+        # State of charge section.
+        **_soc_stats(overview.get("battery_soc", pd.Series(dtype=float))),
         "total": total,
         "healthy": int((classification == "HEALTHY").sum()),
         "watch": int((classification == "WATCH").sum()),
