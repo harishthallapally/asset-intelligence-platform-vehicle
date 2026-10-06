@@ -91,7 +91,7 @@ def battery_count_for_station(index: int) -> int:
 # Keep this anchor at (demo date - 90 days) so the newest row reads as "today"
 # in a live demo - every engine derives its `as_of` from the data's own max
 # date, never the wall clock, so a stale anchor silently ages the whole story.
-DATE_START = pd.Timestamp("2026-07-02 19:00:00")  # window ends 2026-10-01 16:00
+DATE_START = pd.Timestamp("2026-07-07 19:00:00")  # window ends 2026-10-06 16:00
 
 # A profile's offsets are only meaningful if they show up as a DEVIATION
 # from that asset's own baseline - and compute_baselines() (ai/features/
