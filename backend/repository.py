@@ -1973,31 +1973,28 @@ def get_fleet_health_distribution() -> dict:
         # 300 assets, with the per-type breakdown underneath. A dataset with
         # no vehicles contributes a zero-total entry, which is harmless.
         "vehicle": get_vehicle_health_distribution(),
-        # Software joins the pooled total on the same terms as 2W EV. A dataset
-        # with no software assets contributes a zero-total entry, harmlessly.
-        "app": get_app_health_distribution(),
     }
 
     total = sum(v["total"] for v in pooled_by_type.values())
-    # not_scored is read with a default rather than required of every type: it
-    # is a state only the software asset can currently be in (§19.3), and making
-    # four hardware functions each return a permanent zero to say so would be
-    # noise.
-    #
-    # It is DISJOINT from the three health bands - a NOT_SCORED cohort has no
-    # health classification at all - so healthy + warning + critical +
-    # not_scored is the whole population of every type that reports it. Note
-    # `offline` is NOT disjoint and never has been: an offline asset is also
-    # counted in whichever band its last score put it in, so the five buckets
-    # together over-count. That predates this change; it is recorded here
-    # because adding a fifth bucket makes it look like a new discrepancy.
-    _zero = {"count": 0, "percent": 0.0}
     counts = {
-        bucket: sum(v.get(bucket, _zero)["count"] for v in pooled_by_type.values())
-        for bucket in ("healthy", "warning", "critical", "offline", "not_scored")
+        bucket: sum(v[bucket]["count"] for v in pooled_by_type.values())
+        for bucket in ("healthy", "warning", "critical", "offline")
     }
 
-    by_type = {**pooled_by_type, "dock": get_dock_health_distribution()}
+    # Software is reported BESIDE the pool, not inside it - the same treatment
+    # `dock` already gets, for a different but equally real reason. A dock is
+    # excluded because it is the same physical bay as its charger and would be
+    # counted twice; a software cohort is excluded because it is not an
+    # individual thing at all. 120 cohorts stand for ~60,000 installs, so
+    # averaging them into a per-asset health percentage alongside individual
+    # batteries mixes two different units and produces a figure that is about
+    # neither. Its own numbers are in `by_asset_type["app"]` and in the
+    # Command Center's `apps` block, where the denominator is unambiguous.
+    by_type = {
+        **pooled_by_type,
+        "dock": get_dock_health_distribution(),
+        "app": get_app_health_distribution(),
+    }
 
     return {
         "total": total,
@@ -2043,7 +2040,6 @@ def get_fleet_risk_summary() -> dict:
         "charger": _charger_risk_counts(),
         "station": _station_risk_counts(),
         "vehicle": _vehicle_risk_counts(),
-        "app": _app_risk_counts(),
     }
 
     # Apply the demo predicted-failure breakdown onto each pooled type, so the
@@ -2063,7 +2059,8 @@ def get_fleet_risk_summary() -> dict:
         for metric in ("high_risk_assets", "maintenance_due", "predicted_failures")
     }
 
-    by_type = {**pooled_by_type, "dock": _dock_risk_counts()}
+    # Beside the pool, not inside it - see get_fleet_health_distribution().
+    by_type = {**pooled_by_type, "dock": _dock_risk_counts(), "app": _app_risk_counts()}
 
     return {
         "total": total,

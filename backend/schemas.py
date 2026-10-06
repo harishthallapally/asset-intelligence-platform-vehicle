@@ -567,11 +567,13 @@ class AssetTypeHealthDistribution(BaseModel):
     warning: DistributionBucket
     critical: DistributionBucket
     offline: DistributionBucket
-    # V3.0 addendum §24. Counted in `total` but deliberately outside the three
-    # health bands: a cohort below §19.3's exposure floor is one the platform
-    # cannot see, which is not the same claim as "healthy" and must never
-    # render as one. Defaults to an empty bucket because only the software
-    # asset type can currently be in this state.
+    # V3.0 addendum §24. Counted in that type's own `total` but deliberately
+    # outside its three health bands: a cohort below §19.3's exposure floor is
+    # one the platform cannot see, which is not the same claim as "healthy" and
+    # must never render as one. Defaults to an empty bucket because only the
+    # software asset type can currently be in this state - and software is
+    # reported beside the pooled fleet total rather than inside it, so the
+    # top-level bucket is always zero (see get_fleet_health_distribution()).
     not_scored: DistributionBucket = DistributionBucket(count=0, percent=0.0)
 
 
