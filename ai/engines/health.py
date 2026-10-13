@@ -22,6 +22,21 @@ HEALTH_WEIGHTS = {
 class MetricCheck:
     metric: str
     direction: str  # high_bad | low_bad | either
+    # Floor on the baseline standard deviation, in the metric's own units.
+    #
+    # A z-score assumes the baseline spread describes the metric's normal
+    # range. That breaks for a metric whose day-to-day spread is far tighter
+    # than its operationally meaningful variation: battery efficiency has a
+    # baseline std of 1.6 percentage points, but a healthy pack still drops
+    # 11.8pp at p90 simply by being charged on a different unit. Scored
+    # literally that is 6.5 sigma and costs ~97 of the metric's 100 points, so
+    # 666 perfectly healthy batteries fell out of HEALTHY the moment the
+    # efficiency signal started working at all.
+    #
+    # The floor says "deviations smaller than this are not meaningful for this
+    # metric" without touching the shared 15-points-per-sigma slope. None (the
+    # default) leaves every existing check scoring exactly as before.
+    min_std: float | None = None
 
 
 HEALTH_CHECKS: dict[str, list[MetricCheck]] = {
@@ -107,6 +122,10 @@ def compute_dimension_health_scores(
             current = merged[check.metric]
             mean = merged[mean_col]
             std = merged[std_col] if std_col in merged.columns else pd.Series(0.0, index=merged.index)
+            # Applied before the z-score so the floor widens the band a
+            # deviation is measured against - see MetricCheck.min_std.
+            if check.min_std is not None:
+                std = std.clip(lower=check.min_std)
             valid = current.notna() & mean.notna()
 
             z = z_score_vectorized(current, mean, std)

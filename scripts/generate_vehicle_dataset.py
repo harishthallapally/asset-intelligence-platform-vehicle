@@ -49,11 +49,12 @@ sys.path.insert(0, str(PROJECT_ROOT))
 
 from ai.asset_config import get_asset_model  # noqa: E402
 from ai.reference import coordinates_for_station  # noqa: E402
+from ai.ingestion.schemas import resolve_dataset_file  # noqa: E402
 from backend.config import settings  # noqa: E402
 
 # Kept identical to scripts/generate_multi_station_dataset.py - see that
 # script's notes on why the window length and the ramp both matter.
-DATE_START = pd.Timestamp("2026-07-07 19:00:00")  # aligned to the QIS window (ends 2026-10-06 16:00)
+DATE_START = pd.Timestamp("2026-07-14 19:00:00")  # aligned to the QIS window (ends 2026-10-13 16:00)
 WINDOW_DAYS = 91
 DEGRADE_WINDOW_DAYS = 10
 
@@ -467,8 +468,9 @@ def main() -> None:
     out_dir = settings.datasets_dir / args.dataset
     if not out_dir.is_dir():
         raise SystemExit(f"No such dataset directory: {out_dir}")
-    dock_master_path = out_dir / "station_dock_master.csv"
-    if not dock_master_path.exists():
+    # Gzipped or plain - the QIS half may be either (see resolve_dataset_file).
+    dock_master_path = resolve_dataset_file(out_dir, "station_dock_master.csv")
+    if dock_master_path is None:
         raise SystemExit(f"{out_dir} has no station_dock_master.csv - not a dataset directory.")
 
     station_ids = sorted(pd.read_csv(dock_master_path)["station_id"].unique().tolist())
@@ -482,16 +484,16 @@ def main() -> None:
     registry = build_vehicle_registry(args.vehicles, station_ids, rng)
     telemetry = generate_telemetry(registry, timestamps, args.step_minutes, rng)
 
-    registry.drop(columns=["_profile", "_severity", "_firmware_bad"]).to_csv(out_dir / "vehicle_master.csv", index=False)
+    registry.drop(columns=["_profile", "_severity", "_firmware_bad"]).to_csv(out_dir / "vehicle_master.csv.gz", index=False)
     # Ground truth for validation only. Deliberately NOT in
     # ai/ingestion/schemas.py's CSV_FILES or OPTIONAL_CSV_FILES, so the
     # platform never ingests it and cannot score against the answer key.
     registry[["asset_id", "_profile", "_severity"]].rename(
         columns={"_profile": "profile", "_severity": "severity"}
     ).to_csv(out_dir / "vehicle_profiles_truth.csv", index=False)
-    telemetry.to_csv(out_dir / "vehicle_telemetry.csv", index=False)
+    telemetry.to_csv(out_dir / "vehicle_telemetry.csv.gz", index=False)
 
-    size_mb = sum((out_dir / f).stat().st_size for f in ["vehicle_master.csv", "vehicle_telemetry.csv"]) / 1024**2
+    size_mb = sum((out_dir / f).stat().st_size for f in ["vehicle_master.csv.gz", "vehicle_telemetry.csv.gz"]) / 1024**2
     print(f"Wrote 2W EV data into {out_dir} ({size_mb:.1f} MB)")
     print(f"  vehicle_master.csv:    {len(registry):>7} rows")
     print(f"  vehicle_telemetry.csv: {len(telemetry):>7} rows "

@@ -78,6 +78,26 @@ def build_battery_telemetry_daily(battery_data: pd.DataFrame) -> pd.DataFrame:
     )
 
 
+# Charger states in which power is actually flowing, and therefore the only
+# ones where efficiency and charging duration mean anything.
+#
+# An IDLE or OFFLINE charger reports efficiency_percent = 0. That is not 0%
+# efficiency, it is "no power is moving, the question does not apply" - and 29%
+# of all charger rows are in that state. Averaging them in dragged every
+# battery's efficiency_mean toward zero and, where a pack's only dock time that
+# day happened to be idle, produced a flat 0.0 that read as a catastrophic
+# charger fault. efficiency_mean feeds ai/engines/battery_health.py, so this
+# was quietly depressing health scores across the fleet.
+#
+# FAULT is deliberately INCLUDED: those rows carry real efficiency readings
+# (54-94%), power was flowing, and excluding them would hide exactly the
+# degradation the platform exists to catch.
+#
+# Same trap and same fix as ai/features/charger_engineering.py's under-load
+# split and ai/features/vehicle_engineering.py's driving-rows-only split.
+POWERED_CHARGER_STATES = ("CHARGING", "COMPLETED", "FAULT")
+
+
 def build_battery_charging_daily(charger_data: pd.DataFrame) -> pd.DataFrame:
     """The battery's own charging sessions, wherever/whichever charger it
     used that day - grouped by (battery_id, date), not by dock/charger."""
@@ -87,13 +107,26 @@ def build_battery_charging_daily(charger_data: pd.DataFrame) -> pd.DataFrame:
     df = df.rename(columns={"battery_id": "asset_id"})
     df["_has_charger_fault"] = df["fault_code"].notna()  # see build_battery_telemetry_daily()'s note
 
-    return df.groupby(["asset_id", "date"], as_index=False).agg(
+    # Fault count is over EVERY row - a fault raised on an idle charger is
+    # still a fault, and counting it only while charging would undercount the
+    # reliability signal.
+    faults = df.groupby(["asset_id", "date"], as_index=False).agg(
+        charger_fault_count=("_has_charger_fault", "sum"),
+    )
+
+    # The power metrics are over powered rows only - see POWERED_CHARGER_STATES.
+    powered = df[df["charger_status"].isin(POWERED_CHARGER_STATES)]
+    metrics = powered.groupby(["asset_id", "date"], as_index=False).agg(
         charging_duration_mean=("charging_duration_sec", "mean"),
         efficiency_mean=("efficiency_percent", "mean"),
         efficiency_min=("efficiency_percent", "min"),
         output_current_std=("output_current_a", "std"),
-        charger_fault_count=("_has_charger_fault", "sum"),
     )
+
+    # Outer join: a day spent entirely idle still produces a row (so a charger
+    # fault on it is not lost), with the power metrics left NULL rather than
+    # zeroed - "it never charged" is not "it charged at 0% efficiency".
+    return faults.merge(metrics, on=["asset_id", "date"], how="outer")
 
 
 def build_battery_swap_daily(swap_records: pd.DataFrame) -> pd.DataFrame:

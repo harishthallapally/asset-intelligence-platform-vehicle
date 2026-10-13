@@ -289,6 +289,33 @@ OPTIONAL_CSV_FILES: dict[str, str] = {
 
 ALL_CSV_FILES: dict[str, str] = {**CSV_FILES, **OPTIONAL_CSV_FILES}
 
+
+def resolve_dataset_file(directory, filename: str):
+    """The on-disk path for a dataset table, gzipped or plain.
+
+    The shipped dataset stores its large tables as `.csv.gz`: the raw CSVs are
+    189MB, which is both what every deploy has to upload and what sits in git
+    history, and they compress about 4.6x. pandas reads and writes `.csv.gz`
+    transparently from the extension, so nothing downstream of this function
+    needs to know which form it got.
+
+    `.csv.gz` is preferred and plain `.csv` is the fallback, rather than the
+    other way round, so a directory holding both serves the compressed one.
+    The fallback is not legacy support that can be removed later: the other
+    datasets in data/raw_datasets/ are still plain CSV and must keep loading.
+
+    Returns None when neither exists, so callers can report a missing table
+    rather than a missing `.gz`.
+    """
+    from pathlib import Path
+
+    directory = Path(directory)
+    gz = directory / f"{filename}.gz"
+    if gz.exists():
+        return gz
+    plain = directory / filename
+    return plain if plain.exists() else None
+
 TIMESTAMP_COLUMNS: dict[str, list[str]] = {
     "swap_records": ["timestamp_start", "timestamp_end"],
     "vehicle_telemetry": ["timestamp"],

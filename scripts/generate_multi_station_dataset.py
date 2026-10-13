@@ -91,7 +91,7 @@ def battery_count_for_station(index: int) -> int:
 # Keep this anchor at (demo date - 90 days) so the newest row reads as "today"
 # in a live demo - every engine derives its `as_of` from the data's own max
 # date, never the wall clock, so a stale anchor silently ages the whole story.
-DATE_START = pd.Timestamp("2026-07-07 19:00:00")  # window ends 2026-10-06 16:00
+DATE_START = pd.Timestamp("2026-07-14 19:00:00")  # window ends 2026-10-13 16:00
 
 # A profile's offsets are only meaningful if they show up as a DEVIATION
 # from that asset's own baseline - and compute_baselines() (ai/features/
@@ -841,6 +841,83 @@ def generate_peripheral_data(
     return df.sort_values("timestamp").reset_index(drop=True)
 
 
+def add_field_heartbeats(battery_data: pd.DataFrame, timestamps: pd.DatetimeIndex) -> pd.DataFrame:
+    """One daily reading per battery on the days it was never in a dock.
+
+    battery_data is DOCK-shaped: generate_charger_and_battery() emits a row per
+    dock per timestep carrying whichever pack is sitting in it. With 3,124 packs
+    across 390 docks a battery is docked roughly 12% of the time, so 38% of all
+    battery-days had no reading at all and any per-battery trend chart came back
+    full of holes.
+
+    That is not wrong as a model of a CHARGER feed - a dock genuinely cannot see
+    a pack that is out on a vehicle. It is wrong as a model of a SMART battery,
+    which is what this platform is built around: the pack has its own BMS and
+    reports over the vehicle's telematics link exactly as the 2W EV asset does.
+    So the gap is filled with a once-a-day field heartbeat rather than by
+    interpolating the charts downstream, which would invent readings the data
+    never contained.
+
+    Each synthetic row is derived from that battery's OWN nearest docked
+    reading, carried forward then backward within the battery. That matters:
+    a thermally-degraded pack has to keep reading hot while it is away, and a
+    pack losing capacity has to keep its depressed SOH. Deriving from the fleet
+    instead would quietly launder every injected fault out of the gaps.
+
+    Values are set to a discharging state - negative current, SOC drawn down,
+    no dock - because that is what the pack is doing while it is out.
+    """
+    dates = pd.DatetimeIndex(sorted(pd.DatetimeIndex(timestamps).normalize().unique()))
+    battery_ids = np.sort(battery_data["battery_id"].unique())
+
+    df = battery_data.copy()
+    df["_date"] = df["timestamp"].dt.normalize()
+    # One representative docked reading per battery-day: the last of that day,
+    # so a pack that arrived mid-day carries its settled state rather than the
+    # moment it was plugged in.
+    rep = (
+        df.sort_values("timestamp")
+        .groupby(["battery_id", "_date"], as_index=False)
+        .last()
+        .set_index(["battery_id", "_date"])
+    )
+
+    full = pd.MultiIndex.from_product([battery_ids, dates], names=["battery_id", "_date"])
+    missing = full.difference(rep.index)
+    if missing.empty:
+        return battery_data
+
+    # Carry each battery's own state across its gaps, forward first then
+    # backward so a pack whose first days are a gap still gets its own values.
+    filled = rep.reindex(full).groupby(level="battery_id").ffill().groupby(level="battery_id").bfill()
+    synth = filled.loc[missing].reset_index()
+
+    rng = np.random.default_rng(4242)
+    n = len(synth)
+
+    # Midday stamp: unambiguous as a daily heartbeat rather than a dock reading.
+    synth["timestamp"] = synth["_date"] + pd.Timedelta(hours=12)
+    synth["dock_id"] = pd.NA  # not in a dock - that is the whole point
+    synth["battery_status"] = "IN_USE"
+    synth["charging_duration_sec"] = 0
+
+    # Out on a vehicle: drawing down, not charging.
+    soc = synth["soc_percent"].astype(float).to_numpy()
+    synth["soc_percent"] = np.clip(soc - rng.uniform(8.0, 34.0, n), 6.0, 97.0).round(1)
+    synth["current_a"] = np.clip(rng.normal(-18.0, 5.0, n), -34.0, -3.0).round(2)
+    synth["voltage_v"] = (48.0 + synth["soc_percent"].to_numpy() / 100.0 * 10.5 + rng.normal(0, 0.25, n)).round(2)
+
+    # In use runs warmer than sitting on a dock but cooler than charging. The
+    # battery's own offset is preserved, so a thermal fault stays a thermal fault.
+    bump = rng.uniform(1.0, 3.2, n)
+    for col in ("temperature_avg_c", "temperature_min_c", "temperature_max_c"):
+        synth[col] = (synth[col].astype(float).to_numpy() + bump).round(1)
+
+    synth = synth.drop(columns=["_date"])[battery_data.columns]
+    out = pd.concat([battery_data, synth], ignore_index=True)
+    return out.sort_values(["timestamp", "station_id", "battery_id"]).reset_index(drop=True)
+
+
 def generate(dataset_name: str, step_minutes: int) -> None:
     n_steps = int(round(91 * 24 * 60 / step_minutes))  # 91-day range, fixed - see module docstring
     rng_master = np.random.default_rng(42)
@@ -882,17 +959,22 @@ def generate(dataset_name: str, step_minutes: int) -> None:
     station_dock_master = pd.concat(all_dock_master, ignore_index=True)
     charger_data = pd.concat(all_charger, ignore_index=True)
     battery_data = pd.concat(all_battery, ignore_index=True)
+    # Fill the days a pack spent away from any dock - see add_field_heartbeats().
+    before = len(battery_data)
+    battery_data = add_field_heartbeats(battery_data, timestamps)
+    print(f"  battery field heartbeats: +{len(battery_data) - before:,} rows "
+          f"({before:,} docked -> {len(battery_data):,} total)")
     swap_records = pd.concat(all_swap, ignore_index=True)
     peripheral_data = pd.concat(all_peripheral, ignore_index=True)
 
     out_dir = settings.datasets_dir / dataset_name
     out_dir.mkdir(parents=True, exist_ok=True)
 
-    station_dock_master.to_csv(out_dir / "station_dock_master.csv", index=False)
-    charger_data.to_csv(out_dir / "charger_data.csv", index=False)
-    battery_data.to_csv(out_dir / "battery_data.csv", index=False)
-    swap_records.to_csv(out_dir / "swap_records.csv", index=False)
-    peripheral_data.to_csv(out_dir / "peripheral_data.csv", index=False)
+    station_dock_master.to_csv(out_dir / "station_dock_master.csv.gz", index=False)
+    charger_data.to_csv(out_dir / "charger_data.csv.gz", index=False)
+    battery_data.to_csv(out_dir / "battery_data.csv.gz", index=False)
+    swap_records.to_csv(out_dir / "swap_records.csv.gz", index=False)
+    peripheral_data.to_csv(out_dir / "peripheral_data.csv.gz", index=False)
 
     summary = pd.DataFrame(
         [
@@ -905,7 +987,7 @@ def generate(dataset_name: str, step_minutes: int) -> None:
     )
     summary.to_csv(out_dir / "dataset_summary.csv", index=False)
 
-    total_mb = sum((out_dir / f).stat().st_size for f in ["station_dock_master.csv", "charger_data.csv", "battery_data.csv", "swap_records.csv", "peripheral_data.csv"]) / 1024**2
+    total_mb = sum((out_dir / f).stat().st_size for f in ["station_dock_master.csv.gz", "charger_data.csv.gz", "battery_data.csv.gz", "swap_records.csv.gz", "peripheral_data.csv.gz"]) / 1024**2
 
     print(f"\nWrote dataset '{dataset_name}' to {out_dir} ({total_mb:.0f} MB raw CSV)")
     print(summary.to_string(index=False))

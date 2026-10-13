@@ -82,7 +82,7 @@ from ai.features.station_pipeline import compute_and_write_station_features, run
 from ai.features.app_pipeline import run_app_feature_engineering
 from ai.features.vehicle_pipeline import compute_and_write_vehicle_features, run_vehicle_feature_engineering
 from ai.ingestion.pipeline import run_ingestion
-from ai.ingestion.schemas import CSV_FILES
+from ai.ingestion.schemas import CSV_FILES, resolve_dataset_file
 from ai.memory_utils import release_memory_to_os
 
 REQUIRED_CSV_FILES = list(CSV_FILES.values())
@@ -104,7 +104,7 @@ def list_datasets(datasets_dir: Path) -> list[dict]:
     for entry in sorted(datasets_dir.iterdir()):
         if not entry.is_dir():
             continue
-        missing = [f for f in REQUIRED_CSV_FILES if not (entry / f).exists()]
+        missing = [f for f in REQUIRED_CSV_FILES if resolve_dataset_file(entry, f) is None]
         if not missing:
             datasets.append({"name": entry.name, "path": str(entry)})
     return datasets
@@ -117,7 +117,7 @@ def resolve_dataset_dir(datasets_dir: Path, name: str) -> Path:
     if not candidate.is_dir():
         available = [d["name"] for d in list_datasets(datasets_dir)]
         raise ValueError(f"Unknown dataset: {name}. Available: {available}")
-    missing = [f for f in REQUIRED_CSV_FILES if not (candidate / f).exists()]
+    missing = [f for f in REQUIRED_CSV_FILES if resolve_dataset_file(candidate, f) is None]
     if missing:
         raise ValueError(f"Dataset '{name}' is missing required file(s): {missing}")
     return candidate

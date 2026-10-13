@@ -7,6 +7,7 @@ import pandas as pd
 
 from ai.ingestion.schemas import (
     ALL_CSV_FILES,
+    resolve_dataset_file,
     CATEGORY_COLUMNS,
     CSV_DTYPES,
     CSV_FILES,
@@ -50,9 +51,11 @@ def load_csv_table(raw_data_dir: Path, table_name: str) -> tuple[pd.DataFrame, T
         raise IngestionError(f"Unknown table: {table_name}")
 
     source_file = ALL_CSV_FILES[table_name]
-    source_path = raw_data_dir / source_file
-    if not source_path.exists():
-        raise IngestionError(f"Missing source file: {source_path}")
+    # Gzipped or plain - see resolve_dataset_file(). pandas decompresses from
+    # the extension, so the read below is unchanged either way.
+    source_path = resolve_dataset_file(raw_data_dir, source_file)
+    if source_path is None:
+        raise IngestionError(f"Missing source file: {raw_data_dir / source_file} (.gz or plain)")
 
     # Explicit dtypes (ai/ingestion/schemas.py's CSV_DTYPES) where we have
     # them - see that dict's comment for why this matters at multi-station
@@ -106,7 +109,7 @@ def load_all_tables(raw_data_dir: Path) -> tuple[dict[str, pd.DataFrame], list[T
         results.append(result)
 
     for table_name, source_file in OPTIONAL_CSV_FILES.items():
-        if not (raw_data_dir / source_file).exists():
+        if resolve_dataset_file(raw_data_dir, source_file) is None:
             continue
         df, result = load_csv_table(raw_data_dir, table_name)
         tables[table_name] = df

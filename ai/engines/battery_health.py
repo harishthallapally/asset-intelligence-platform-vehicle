@@ -35,7 +35,12 @@ BATTERY_HEALTH_CHECKS: dict[str, list[MetricCheck]] = {
         MetricCheck("soh_mean", "low_bad"),
     ],
     "charging_electrical": [
-        MetricCheck("efficiency_mean", "low_bad"),
+        # 4pp floor: measured, the healthy fleet's own p90 efficiency drop is
+        # 11.8pp against a 1.6pp baseline std, while the charging-anomaly
+        # cohort drops a median 18.9pp. The floor puts a healthy pack at 2.9
+        # sigma and a genuine fault at 4.7, so the fault still separates while
+        # ordinary charger-to-charger variation stops reading as degradation.
+        MetricCheck("efficiency_mean", "low_bad", min_std=4.0),
         MetricCheck("output_current_std", "either"),
     ],
     "operational": [

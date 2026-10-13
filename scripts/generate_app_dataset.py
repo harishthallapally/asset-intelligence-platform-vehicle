@@ -75,17 +75,18 @@ PROJECT_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(PROJECT_ROOT))
 
 from ai.reference import city_for_station  # noqa: E402
+from ai.ingestion.schemas import resolve_dataset_file  # noqa: E402
 from backend.config import settings  # noqa: E402
 
 # Kept identical to the QIS and 2W EV generators.
-DATE_START = pd.Timestamp("2026-07-07 19:00:00")
+DATE_START = pd.Timestamp("2026-07-14 19:00:00")
 WINDOW_DAYS = 91
 DEGRADE_WINDOW_DAYS = 10
 # The last reading must land on the same wall-clock instant every other asset
 # type ends on, because ai/features/baselines.py presents that timestamp as the
 # dashboard's scored_at (AS_OF_TIME_OF_DAY = 16:00). A software asset two hours
 # ahead of the fleet would put the whole demo on two different "as of" times.
-WINDOW_END = DATE_START + pd.Timedelta(days=WINDOW_DAYS) - pd.Timedelta(hours=3)  # 2026-10-06 16:00
+WINDOW_END = DATE_START + pd.Timedelta(days=WINDOW_DAYS) - pd.Timedelta(hours=3)  # 2026-10-13 16:00
 
 # Android rollup bucket size. Six hours is §19.4's stability detection window,
 # which is the finest granularity anything downstream actually consumes - see
@@ -855,8 +856,9 @@ def main() -> None:
     out_dir = settings.datasets_dir / args.dataset
     if not out_dir.is_dir():
         raise SystemExit(f"No such dataset directory: {out_dir}")
-    dock_master_path = out_dir / "station_dock_master.csv"
-    if not dock_master_path.exists():
+    # Gzipped or plain - the QIS half may be either (see resolve_dataset_file).
+    dock_master_path = resolve_dataset_file(out_dir, "station_dock_master.csv")
+    if dock_master_path is None:
         raise SystemExit(f"{out_dir} has no station_dock_master.csv - not a dataset directory.")
 
     stations = sorted(pd.read_csv(dock_master_path)["station_id"].unique().tolist())
@@ -868,9 +870,9 @@ def main() -> None:
     events = generate_exit_events(telemetry, registry, rng)
 
     master_cols = [c for c in registry.columns if not c.startswith("_")]
-    registry[master_cols].to_csv(out_dir / "app_cohort_master.csv", index=False)
-    telemetry.to_csv(out_dir / "app_telemetry.csv", index=False)
-    events.to_csv(out_dir / "app_exit_events.csv", index=False)
+    registry[master_cols].to_csv(out_dir / "app_cohort_master.csv.gz", index=False)
+    telemetry.to_csv(out_dir / "app_telemetry.csv.gz", index=False)
+    events.to_csv(out_dir / "app_exit_events.csv.gz", index=False)
 
     # Ground truth for validation only. Deliberately NOT in
     # ai/ingestion/schemas.py's CSV_FILES or OPTIONAL_CSV_FILES, so the platform
@@ -896,7 +898,7 @@ def main() -> None:
     truth["below_exposure_floor"] = truth["window_sessions"] < EXPOSURE_FLOOR_SESSIONS * 28
     truth.to_csv(out_dir / "app_profiles_truth.csv", index=False)
 
-    files = ["app_cohort_master.csv", "app_telemetry.csv", "app_exit_events.csv"]
+    files = ["app_cohort_master.csv.gz", "app_telemetry.csv.gz", "app_exit_events.csv.gz"]
     size_mb = sum((out_dir / f).stat().st_size for f in files) / 1024**2
     print(f"Wrote software-asset data into {out_dir} ({size_mb:.1f} MB)")
     print(f"  app_cohort_master.csv: {len(registry):>8} rows")

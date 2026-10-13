@@ -1170,6 +1170,38 @@ def get_battery_telemetry(battery_id: str, days: int = 30) -> list[dict]:
     if daily.empty:
         return []
     subset = daily[daily["asset_id"] == battery_id].sort_values("date")
+
+    # A battery only reports while it is sitting in a dock - out on a vehicle
+    # it has no BMS telemetry at all. build_battery_daily_features() outer-joins
+    # the battery-side aggregates with the SWAP-side ones, so a day where this
+    # pack was swapped but never docked long enough to report produces a row
+    # carrying swap_success_rate and nothing else. 22% of all daily rows are
+    # like that, and serving them into a trend chart is what made this endpoint
+    # look broken: every telemetry series came back null on those dates.
+    #
+    # They are dropped here rather than in the feature layer, because they are
+    # real and the scoring engines want them - a swap that happened is a swap
+    # that happened. They are simply not TELEMETRY, which is what this endpoint
+    # serves. Days where the pack genuinely was measured are kept untouched,
+    # including their own honest nulls: output_current_std is undefined on a day
+    # with a single reading, and saying so beats inventing a zero.
+    telemetry_metrics = [
+        c
+        for c in (
+            "battery_temperature_mean",
+            "charging_duration_mean",
+            "efficiency_mean",
+            "soh_mean",
+            "cell_voltage_delta_mean",
+        )
+        if c in subset.columns
+    ]
+    if telemetry_metrics:
+        subset = subset[subset[telemetry_metrics].notna().any(axis=1)]
+
+    # Trimmed AFTER the filter, so `days` means "the last N days this battery
+    # was actually measured" rather than N calendar rows of which a fifth are
+    # blank.
     if days:
         subset = subset.tail(days)
 
