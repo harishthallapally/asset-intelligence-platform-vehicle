@@ -29,6 +29,11 @@ import sys
 import urllib.request
 from pathlib import Path
 
+# Running this as `python scripts/verify_app_scenarios.py` puts scripts/ on
+# sys.path, not the repo root, so the `ai.reference_maintenance` import below
+# fails. The sibling verifier does the same thing; keep them consistent.
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
 DEFAULT_BASE = "https://asset-intelligence-platform-production-9fac.up.railway.app"
 DEFAULT_TRUTH = Path("data/raw_datasets/multi_station_cloud/app_profiles_truth.csv")
 
