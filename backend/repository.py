@@ -1631,10 +1631,17 @@ def get_station_scores_overview() -> pd.DataFrame:
     return df
 
 
-def list_station_scores(insights_only: bool = False) -> list[dict]:
-    df = get_station_scores_overview()
-    if df.empty:
-        return []
+def _station_rows(df, insights_only: bool = False) -> list[dict]:
+    """Project station columns and attach the insight metadata.
+
+    Both station list builders go through this. They used not to:
+    list_station_scores() attached the insight counts and the has_insights
+    flag while get_station_risk_list() only projected columns, so
+    /stations/risk/top - the route the UI actually reads - returned
+    has_insights=False and insight_count=0 for every station even though
+    /stations/{id} had a card for each. One helper, so the two cannot drift
+    apart again.
+    """
     cols = [c for c in STATION_SCORE_COLUMNS if c in df.columns]
     rows = [_attach_station_insights(r, include_insights=False) for r in _records(df[cols])]
     # Stations bypass _with_insight_flag and do NOT derive this from
@@ -1651,6 +1658,13 @@ def list_station_scores(insights_only: bool = False) -> list[dict]:
     if insights_only:
         rows = [row for row in rows if row["has_insights"]]
     return rows
+
+
+def list_station_scores(insights_only: bool = False) -> list[dict]:
+    df = get_station_scores_overview()
+    if df.empty:
+        return []
+    return _station_rows(df, insights_only=insights_only)
 
 
 def get_station_detail(station_id: str, include_context: bool = False) -> dict | None:
@@ -1699,7 +1713,9 @@ def get_station_detail(station_id: str, include_context: bool = False) -> dict |
     return _attach_station_insights(detail, include_insights=True, include_context=include_context)
 
 
-def get_station_risk_list(sort_by: str = "risk", order: str = "desc") -> list[dict]:
+def get_station_risk_list(
+    sort_by: str = "risk", order: str = "desc", insights_only: bool = False
+) -> list[dict]:
     overview = get_station_scores_overview()
     if overview.empty:
         return []
@@ -1722,8 +1738,9 @@ def get_station_risk_list(sort_by: str = "risk", order: str = "desc") -> list[di
     else:
         raise ValueError(f"Invalid sort_by: {sort_by}")
 
-    cols = [c for c in STATION_SCORE_COLUMNS if c in df.columns]
-    return _records(df[cols])
+    # Same projection + insight attachment as list_station_scores; the sort
+    # above has already run, and _station_rows preserves row order.
+    return _station_rows(df, insights_only=insights_only)
 
 
 def get_offline_battery_count(stale_days: int = BATTERY_STALE_DAYS) -> int:
