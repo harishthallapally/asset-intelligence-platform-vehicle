@@ -311,38 +311,52 @@ CURATED_INSIGHTS: dict[str, list[dict]] = {
     # Item 3: abnormal behaviour after the latest software update (2.2.3)
     "EV-2W-1112": [
         {
-            "category": "firmware_regression", "label": "Post-update regression",
-            "severity": "HIGH", "basis": "firmware_correlation", "contributes_uplift": True,
-            "headline": "Abnormal behaviour observed after update to software version 2.2.3",
+            "category": "telemetry_blind_spot", "label": "Offline too often to trust its other scores",
+            "severity": "HIGH", "basis": "data_coverage", "contributes_uplift": True,
+            "headline": "Offline two-thirds of the window - battery and motor read healthy on very little data",
             "detail": (
-                "This vehicle was updated to 2.2.3 (latest). Connectivity and power-management anomalies "
-                "began after the update - the behaviour was not present on the prior build."
+                "Connectivity fell from 99% to 12% and offline periods rose from 0% to 66%, putting "
+                "the connectivity dimension at the 10.0 floor - one of only 3 vehicles in the fleet "
+                "of 200 to reach it. The platform's confidence in this finding is 0.73, the highest "
+                "on the page. The caution is what sits beside it: battery 93.8, motor 93.8 and "
+                "energy efficiency 100.0 are computed from a vehicle that was reporting for about a "
+                "third of the window. Those are not clean bills of health, they are thin samples."
             ),
-            "recommended_action": "Consider rolling 2.2.3 back on this cohort and hold further rollout pending review.",
-            "note": "Regression correlated with the 2.2.3 update, not a standalone telemetry deviation.",
+            "recommended_action": "Restore telemetry first, then re-score - do not clear this vehicle on dimension scores collected while it was dark.",
+            "note": "On 2.2.3. The connectivity finding is well-evidenced; the healthy-looking dimensions beside it are not.",
         },
     ],
     "EV-2W-1158": [
         {
-            "category": "firmware_regression", "label": "Post-update regression",
-            "severity": "HIGH", "basis": "firmware_correlation", "contributes_uplift": True,
-            "headline": "Abnormal behaviour observed after update to software version 2.2.3",
+            "category": "cohort_twin", "label": "A second vehicle with the same fingerprint",
+            "severity": "HIGH", "basis": "fleet_correlation", "contributes_uplift": True,
+            "headline": "Thermal signature matches EV-2W-1038 almost exactly - same build, same three numbers",
             "detail": (
-                "Updated to 2.2.3 (latest). Battery / energy-management behaviour turned anomalous after "
-                "the update; earlier builds ran within range."
+                "Battery temperature 33.7C to 47.8C against EV-2W-1038's 31.8C to 49.1C; temperature "
+                "variance 1.8C to 5.2C against its 1.7C to 5.3C; charging duration 8,410s to 13,173s "
+                "(+57%) against its 8,665s to 13,103s (+51%). Battery dimension 13.0 against 13.5. "
+                "Two vehicles agreeing to within a degree and a few percent is a far stronger case "
+                "for a shared cause than either reading alone, and both are on 2.2.3."
             ),
-            "recommended_action": "Hold the 2.2.3 rollout; validate energy-management calibration on this build.",
-            "note": "Regression correlated with the 2.2.3 update.",
+            "recommended_action": "Bench these two together and compare against a 2.1.0 control - a matched pair is the cheapest way to confirm or kill the build hypothesis.",
+            "note": "Agreement this close in a 200-vehicle fleet is the evidence; a single vehicle at 47.8C would not be.",
         },
     ],
     "EV-2W-1144": [
         {
-            "category": "firmware_regression", "label": "Post-update regression",
+            "category": "mode_divergence", "label": "Same build, a third failure mode",
             "severity": "MODERATE", "basis": "firmware_correlation", "contributes_uplift": True,
-            "headline": "Abnormal behaviour observed after update to software version 2.2.3",
-            "detail": "Updated to 2.2.3 (latest); telematics anomalies appeared post-update.",
-            "recommended_action": "Include in the 2.2.3 rollback cohort.",
-            "note": "Regression correlated with the 2.2.3 update.",
+            "headline": "The five 2.2.3 vehicles fail in three different ways - this is the third",
+            "detail": (
+                "Two of the five vehicles on 2.2.3 lost connectivity, two show a battery-thermal "
+                "anomaly, and this one shows neither: range fell from 108.6 km to 69.5 km (-36%) and "
+                "consumption rose from 30.8 to 45.8 Wh/km, with battery 90.3 and motor 98.0 both "
+                "healthy and energy efficiency alone at the 10.0 floor. A build can only be the "
+                "common cause of three unrelated symptoms if one mechanism produces all three. That "
+                "is the question this vehicle puts to the 2.2.3 hypothesis."
+            ),
+            "recommended_action": "Before rolling 2.2.3 back fleet-wide, establish whether one change in it can produce connectivity loss, thermal rise and range loss - or whether the cohort is three coincidences.",
+            "note": "All 5 of the 2.2.3 vehicles are P1, which is a real signal; the divergence in mode is the reason to test it rather than act on it.",
         },
     ],
     # Item 4: "observed three times in the last three months"
@@ -1337,6 +1351,595 @@ CURATED_INSIGHTS: dict[str, list[dict]] = {
             ),
             "recommended_action": "Do not route this as a Samsung-specific defect - segment by release first.",
             "note": "Brand bases are 11-17 cohorts each, far too small to read a 4-versus-0 split as a device-maker effect on its own.",
+        },
+    ],
+
+    # --- batteries: the rest of the risk-ranked first page (2026-11-05) ---
+    # The UI pages the RISK-SORTED list 15 rows at a time, not the id-ordered
+    # list - so "page 1" is get_battery_risk_list()[:15], and the entries below
+    # fill the nine of those fifteen that carried no card. Each one is a
+    # different argument; see scripts/verify_page1_scenarios.py, which asserts
+    # that every asset in the top 15 has a card and that no two share a
+    # headline, rather than naming ids that the next regeneration would move.
+    "BAT01720": [
+        {
+            "category": "single_dimension_risk", "label": "One dimension, high priority",
+            "severity": "HIGH", "basis": "dimension_profile", "contributes_uplift": True,
+            "headline": "P1 on a pack that still scores 80.6 - the risk is one dimension, not general decline",
+            "detail": (
+                "Condition reads Watch and health is 80.6, the highest of the three P1 packs on this "
+                "page, which looks like a contradiction until the dimensions are read separately: "
+                "thermal 96.2, cell balance 96.0, capacity 82.9 and operational a full 100.0, with "
+                "charging/electrical alone at 29.0. Charging efficiency fell from 96.4% to 77.4% and "
+                "that single signal is the whole finding. The anomaly score is 100.0 and the "
+                "prediction window 48 hours, which is what carries it to P1 - a composite health "
+                "number averages this away, and the priority does not."
+            ),
+            "recommended_action": "Raise a warranty claim rather than a repair - the pack is in warranty for another 35 months and only the charging path is implicated.",
+            "note": "Manufactured 2024-10-17 on a 60-month warranty, so ~24 months old. Swaps exclusively at QIS015 (22 of 22).",
+        },
+    ],
+    "BAT02140": [
+        {
+            "category": "warranty_economics", "label": "Same fault, different commercial call",
+            "severity": "MODERATE", "basis": "dimension_profile", "contributes_uplift": False,
+            "headline": "Near-identical to BAT01720, but out of warranty - same repair, different payer",
+            "detail": (
+                "The signature matches BAT01720 almost line for line: charging/electrical 25.2 against "
+                "its 29.0, charging efficiency down 19.9 points against its 19.0, and every other "
+                "dimension intact (thermal 100.0, cell balance 97.8, capacity 87.6, operational "
+                "100.0). The difference is commercial, not technical. BAT01720 has 35 months of "
+                "warranty left; this pack's 24-month cover expired, so the same intervention is "
+                "billable here and free there. Eight of the fifteen packs on this page are still in "
+                "warranty and six are not."
+            ),
+            "recommended_action": "Group this with BAT01720 for one diagnostic visit, but budget it as a paid repair and check the economics against replacement.",
+            "note": "Swaps exclusively at QIS018 (23 of 23), the site whose 15 chargers all show conversion-efficiency loss - worth ruling the chargers out first.",
+        },
+    ],
+    "BAT02118": [
+        {
+            "category": "multi_signal_escalation", "label": "Several signals moving together",
+            "severity": "HIGH", "basis": "signal_breadth", "contributes_uplift": True,
+            "headline": "Five signals moving at once, yet capacity is untouched at 100.0 - this is not an aged pack",
+            "detail": (
+                "The broadest signal set on this page: temperature up from 31.0C to 47.9C, charging "
+                "efficiency down from 96.4% to 71.6%, current variability up from 3.8A to 7.2A, and "
+                "both the temperature and current-instability trends rising. Thermal has fallen to "
+                "14.3. What rules out ordinary ageing is the pair that did not move - capacity sits "
+                "at a full 100.0 and cell balance at 99.4. A pack wearing out loses capacity first; "
+                "this one has lost none."
+            ),
+            "recommended_action": "Inspect cooling and the thermal interface rather than scheduling a capacity test - the capacity dimension is already telling you it will pass.",
+            "note": "Out of warranty (24-month cover, manufactured 2023-08-23). Swaps exclusively at QIS018 (30 of 30).",
+        },
+    ],
+    "BAT01935": [
+        {
+            "category": "bms_fault_onset", "label": "BMS fault events have begun",
+            "severity": "HIGH", "basis": "discrete_fault_events", "contributes_uplift": True,
+            "headline": "BMS fault events went from 0 to 2 - discrete failures now, not drift",
+            "detail": (
+                "Everything else on this page is a trend line. This pack has logged actual BMS fault "
+                "events, 0 to 2 across the window, alongside charging/electrical at 11.4 - close to "
+                "the 10.0 floor that only 15 of the fleet's 3,124 packs reach. Temperature rose from "
+                "31.5C to 44.0C, charging efficiency fell from 96.2% to 72.5%, and operational has "
+                "started to follow at 75.8. Capacity is still 100.0, so the cells are sound and the "
+                "management electronics are not."
+            ),
+            "recommended_action": "Pull the BMS event log before the pack is cycled again - discrete faults are diagnosable in a way that a trend is not.",
+            "note": "In warranty (60-month cover). Swaps exclusively at QIS017 (22 of 22).",
+        },
+    ],
+    "BAT01974": [
+        {
+            "category": "paired_onset", "label": "Second pack at this station with BMS faults",
+            "severity": "HIGH", "basis": "site_correlation", "contributes_uplift": True,
+            "headline": "One of only two packs on this page logging BMS faults - and both run at QIS017",
+            "detail": (
+                "This pack and BAT01935 are the only two of the fifteen on this page with BMS fault "
+                "events, 0 to 3 here and 0 to 2 there, and both swap exclusively at QIS017 (25 of 25 "
+                "and 22 of 22). Operational has fallen to 62.1, the lowest on the page, and current "
+                "variability nearly quadrupled from 4.0A to 14.9A. QIS017 is already known for a "
+                "charger problem - 14 of its 15 units show conversion-efficiency loss - so the open "
+                "question is whether the site is inducing these faults or merely hosting them."
+            ),
+            "recommended_action": "Check whether both packs share specific QIS017 cabinets before treating either as a pack-level BMS defect.",
+            "note": "Two packs is a pairing worth testing, not a site-level conclusion. In warranty (36-month cover).",
+        },
+    ],
+    "BAT01582": [
+        {
+            "category": "early_drift", "label": "Caught before the cells go",
+            "severity": "LOW", "basis": "dimension_profile", "contributes_uplift": False,
+            "headline": "Charging already near the floor at 13.0 while the cells have only just started to drift",
+            "detail": (
+                "Only two signals so far - charging efficiency 96.0% to 76.2% and current variability "
+                "2.4A to 13.2A - and the pack still reads Watch at health 76.7 with thermal 89.8, "
+                "capacity 100.0 and operational 100.0. The reason to act now is the order of the two "
+                "numbers that have moved: charging/electrical is down to 13.0, while cell balance is "
+                "at 83.4, well clear of the 25 packs in the fleet below 50. BAT02016 and BAT02122 on "
+                "this same page show where that ends - cell balance 13.6 and 19.3."
+            ),
+            "recommended_action": "Service the charging path now, while the cells are still recoverable - this is the cheapest intervention on the page.",
+            "note": "In warranty (60-month cover). Swaps exclusively at QIS014 (38 of 38), a site with no known charger fault.",
+        },
+    ],
+    "BAT02076": [
+        {
+            "category": "service_impact", "label": "The rider feels this one",
+            "severity": "HIGH", "basis": "service_outcome", "contributes_uplift": True,
+            "headline": "Thermal at the absolute floor, and swap success has fallen from 97% to 67%",
+            "detail": (
+                "Thermal is at 10.0, the floor, which only 8 of the fleet's 3,124 packs reach, and "
+                "temperature peaked at 49.7C - the highest on this page. Unlike the rest of the page, "
+                "the consequence is already visible to riders: swap success dropped from 97% to 67%, "
+                "so roughly one swap in three now fails. Capacity is still 100.0 and cell balance "
+                "98.5, so the pack itself is sound; the heat is what is failing the swap handshake."
+            ),
+            "recommended_action": "Pull this pack from rotation ahead of the others on this page - it is the only one degrading the service rather than just itself.",
+            "note": "One of two packs on this page showing swap-success decline; BAT02135 is the other. In warranty (60-month cover).",
+        },
+    ],
+    "BAT02111": [
+        {
+            "category": "charger_side_suspected", "label": "Check the chargers before the pack",
+            "severity": "MODERATE", "basis": "cross_asset_linkage", "contributes_uplift": False,
+            "headline": "Efficiency nearly halved, 95.4% to 48.9%, with cells, capacity and operation all perfect",
+            "detail": (
+                "A 46.5-point efficiency collapse, second only to BAT02090's 48.0 on this page - and "
+                "BAT02090's card attributes its loss to the chargers it uses, not to the pack. The "
+                "same question applies here, and harder: cell balance 100.0, capacity 100.0 and "
+                "operational 100.0 are all perfect, with only thermal at 50.5 and charging at 24.1. "
+                "This pack swaps exclusively at QIS018 (31 of 31), where all 15 chargers show "
+                "conversion-efficiency loss. A pack with three perfect dimensions losing half its "
+                "charging efficiency at a site with a known supply fault is the charger's case to answer."
+            ),
+            "recommended_action": "Re-measure this pack on a charger outside QIS018 before authorising any work on it.",
+            "note": "Out of warranty (24-month cover), so misattributing this one to the pack has a direct cost.",
+        },
+    ],
+    "BAT02006": [
+        {
+            "category": "watch_not_act", "label": "On the list, not yet worth a van",
+            "severity": "LOW", "basis": "dimension_profile", "contributes_uplift": False,
+            "headline": "The oldest pack on the page and the mildest fault - monitor, do not dispatch",
+            "detail": (
+                "Manufactured 2023-01-07, the oldest of the fifteen, and still the least degraded: "
+                "health 82.2, charging/electrical 39.3 - the highest of the nine packs added here - "
+                "thermal 84.1, cell balance 97.0, capacity 100.0 and operational 92.5. Two signals, "
+                "charging efficiency 96.4% to 76.2% and current variability 5.7A to 15.4A, both "
+                "consistent with age on a pack approaching four years. It earns its place on the "
+                "page at risk 52.0 and nothing more."
+            ),
+            "recommended_action": "Leave it in service and re-score next cycle; spend the visit on BAT02076 or BAT01935 instead.",
+            "note": "Out of warranty (24-month cover). Swaps exclusively at QIS017 (27 of 27).",
+        },
+    ],
+
+    # --- chargers: the rest of the risk-ranked first page (2026-11-05) ---
+    # QIS026 is the useful one here: 13 of its 15 units are on 1.4.2 and none is
+    # AT_RISK, while both of its 1.5.0 units are - same site, same supply, same
+    # environment, so the build is the only variable. QIS022 is written up as
+    # the counter-example, because there the mapping reverses.
+    "QIS018-CHG06": [
+        {
+            "category": "fault_progression", "label": "The site fault, further along here",
+            "severity": "HIGH", "basis": "dimension_profile", "contributes_uplift": False,
+            "headline": "Second-highest risk at QIS018, and the only unit where the fault has spread past efficiency",
+            "detail": (
+                "Every one of the 15 chargers at QIS018 carries the same conversion-efficiency loss, "
+                "and this unit's efficiency dimension is at the 10.0 floor along with them. What "
+                "separates it is what else has moved: reliability down to 46.8, thermal to 41.6, "
+                "fault events from 0 to 4, and seven concurrent signals including rising temperature, "
+                "declining output power and rising fault frequency. Risk 81.0 puts it second at the "
+                "site behind QIS018-CHG14, and it is one of only three P1 chargers on this page."
+            ),
+            "recommended_action": "Service this unit ahead of the rest of the QIS018 batch - the site-wide supply fix will not address the reliability and thermal loss already on it.",
+            "note": "On 1.4.2, the site's majority build, so firmware does not explain the extra degradation here.",
+        },
+    ],
+    "QIS017-CHG11": [
+        {
+            "category": "site_exception", "label": "The one unit that breaks its site's pattern",
+            "severity": "HIGH", "basis": "site_correlation", "contributes_uplift": False,
+            "headline": "The only QIS017 unit not on efficiency loss - and the only one on firmware 1.5.0",
+            "detail": (
+                "QIS017 runs 14 of its 15 chargers on conversion-efficiency loss. This is the "
+                "fifteenth, and its dominant mode is fault/connectivity instead: reliability at the "
+                "10.0 floor, connectivity down from 98% to 57%, fault events 0 to 5, nine concurrent "
+                "signals. It is also the site's single unit on firmware 1.5.0 against fourteen on "
+                "1.4.2. The exception in the fault mode and the exception in the build are the same "
+                "unit, which is worth more than either fact alone."
+            ),
+            "recommended_action": "Do not fold this into the QIS017 efficiency investigation - it is a different failure, and the build is the first thing to check.",
+            "note": "Reliability at the floor is rare: 10 of the fleet's 384 scored chargers.",
+        },
+    ],
+    "QIS026-CHG11": [
+        {
+            "category": "controlled_comparison", "label": "Same site, same supply, only the build differs",
+            "severity": "HIGH", "basis": "firmware_correlation", "contributes_uplift": False,
+            "headline": "QIS026 runs 13 chargers on 1.4.2 with none at risk, and 2 on 1.5.0 with both at risk",
+            "detail": (
+                "This is the cleanest firmware comparison in the fleet because the site holds "
+                "everything else constant. Thirteen of QIS026's fifteen chargers run 1.4.2 and not "
+                "one of them is AT_RISK - ten are HEALTHY and three are WATCH. The two that run "
+                "1.5.0 are this unit and QIS026-CHG15, and both are AT_RISK with the same "
+                "fault/connectivity mode. Same cabinets, same incoming supply, same ambient "
+                "conditions, same duty - the build is the only variable left."
+            ),
+            "recommended_action": "Roll QIS026's two 1.5.0 units back to 1.4.2 and re-score them; this site will give a cleaner answer on the build than any fleet-wide average.",
+            "note": "Reliability 10.0, connectivity 98% to 64%, fault events 0 to 5. Thirteen-versus-two is a small base, which is why it is proposed as a test rather than a conclusion.",
+        },
+    ],
+    "QIS026-CHG15": [
+        {
+            "category": "score_saturation", "label": "The floor hides how far it actually fell",
+            "severity": "MODERATE", "basis": "dimension_profile", "contributes_uplift": False,
+            "headline": "Efficiency scores at the floor, but efficiency only fell 5.3 points - the real fault is connectivity",
+            "detail": (
+                "The efficiency dimension reads 10.0, the same floor as QIS018-CHG06 - yet the "
+                "underlying measurement barely moved, 96.2% to 90.9%, against a 19.3-point fall on "
+                "that unit. The dimension saturates, so two very different units land on the same "
+                "number. Read the signals instead and the actual fault is elsewhere: reliability at "
+                "10.0, connectivity down from 99% to 63%, fault events 0 to 5, output power "
+                "declining. Ninety-five of the fleet's 384 scored chargers sit at the efficiency "
+                "floor, so that score on its own does not rank anything."
+            ),
+            "recommended_action": "Triage this unit on its connectivity and fault history, not its efficiency score - an efficiency-led repair would target the dimension that moved least.",
+            "note": "The second of QIS026's two 1.5.0 units; see QIS026-CHG11 for the site comparison.",
+        },
+    ],
+    "QIS022-CHG03": [
+        {
+            "category": "counter_example", "label": "Where the firmware story breaks down",
+            "severity": "MODERATE", "basis": "firmware_correlation", "contributes_uplift": False,
+            "headline": "Most fault events on the page at 8 - but here 1.5.0 does not predict the fault mode",
+            "detail": (
+                "Fault events went from 0 to 8, the highest of the fifteen units on this page, with "
+                "connectivity down from 99% to 61% and reliability at the 10.0 floor. The reason to "
+                "read this one carefully is that QIS022 reverses the pattern QIS026 shows so "
+                "cleanly. Its three connectivity units are this one on 1.5.0 plus CHG04 and CHG05 on "
+                "1.4.2, while its other two 1.5.0 units, CHG10 and CHG15, carry efficiency loss "
+                "instead. At this site the build does not sort the units by failure mode."
+            ),
+            "recommended_action": "Investigate QIS022 on its own terms - site conditions, not the build, are the better first hypothesis here.",
+            "note": "Recorded deliberately as the exception to the 1.5.0 correlation; a pattern with no exceptions in a synthetic fleet would be the thing to distrust.",
+        },
+    ],
+    "QIS014-CHG07": [
+        {
+            "category": "thermal_outlier", "label": "The only overheating unit at its site",
+            "severity": "HIGH", "basis": "dimension_profile", "contributes_uplift": False,
+            "headline": "One of just 2 chargers in the fleet with thermal at the floor, and the only one at QIS014",
+            "detail": (
+                "Thermal is at 10.0. Only 2 of the fleet's 384 scored chargers reach that floor, so "
+                "this is close to a unique condition rather than a common degradation. Temperature "
+                "rose from 41.6C to 47.8C and charging efficiency from 95.9% to 76.2%. Its site "
+                "makes it stand out further: 14 of QIS014's 15 chargers carry conversion-efficiency "
+                "loss and this is the one unit whose dominant mode is thermal - and, as at QIS017, "
+                "it is also the site's single unit on firmware 1.5.0."
+            ),
+            "recommended_action": "Check airflow and the cooling path on this unit specifically; the site-wide efficiency work will not touch it.",
+            "note": "CRITICAL at health 49.9. Two of the 43 chargers on 1.5.0 show a thermal dominant mode and this is one of them.",
+        },
+    ],
+
+    # --- vehicles: the rest of the risk-ranked first page (2026-11-05) ---
+    # The 2.2.3 cohort is all 5 of 5 at P1 and all five sit on page 1, which is
+    # the strongest release signal in the fleet - and they fail in three
+    # different modes, which is why EV-2W-1144 is written as a challenge to it
+    # rather than more supporting evidence. Three counter-examples on 2.1.0
+    # (1192, 1099, 1182) keep the build story from being the only one on offer.
+    "EV-2W-1110": [
+        {
+            "category": "low_confidence_high_risk", "label": "Top of the list, bottom of the confidence range",
+            "severity": "HIGH", "basis": "model_confidence", "contributes_uplift": True,
+            "headline": "Highest risk on the page at 84.1, and the least confident finding at 0.31",
+            "detail": (
+                "Four dimensions are down at once - battery 45.7, motor 41.0, operational 44.2 and "
+                "energy efficiency at the 10.0 floor - with consumption up from 37.3 to 66.8 Wh/km, "
+                "a 79% rise and the largest on this page, and range down from 90.8 km to 58.4 km. "
+                "Breadth is exactly why the confidence is 0.31, the lowest of the fifteen: nothing "
+                "dominates, so the model cannot name a mechanism. High risk and low confidence "
+                "together mean inspect, not diagnose."
+            ),
+            "recommended_action": "Send this one for a physical inspection rather than a targeted repair - the data says something is badly wrong and declines to say what.",
+            "note": "On 2.2.0. A composite that falls on four axes at once is usually a vehicle-level fault rather than a component one.",
+        },
+    ],
+    "EV-2W-1075": [
+        {
+            "category": "mode_not_build_specific", "label": "Same failure, different build",
+            "severity": "HIGH", "basis": "fleet_correlation", "contributes_uplift": False,
+            "headline": "Connectivity down to 26% and offline 67% of the time - but this one is on 2.2.0",
+            "detail": (
+                "Connectivity fell from 98% to 26% and offline periods rose from 1% to 67%, which is "
+                "the same magnitude as EV-2W-1112 on 2.2.3 (99% to 12%, 0% to 66%). This vehicle is "
+                "on 2.2.0. Taken with EV-2W-1015, also on 2.2.0 and also at the connectivity floor, "
+                "the picture is that severe telematics loss is not confined to the newest build. "
+                "Battery 52.6 and motor 51.2 have both fallen here too, which EV-2W-1112's have not."
+            ),
+            "recommended_action": "Treat telematics loss as its own investigation spanning builds, rather than folding it into the 2.2.3 review.",
+            "note": "Recorded as a counterweight to the 2.2.3 connectivity pair - the same symptom on an older build weakens the build-specific reading.",
+        },
+    ],
+    "EV-2W-1100": [
+        {
+            "category": "label_vs_evidence", "label": "The label and the data disagree",
+            "severity": "MODERATE", "basis": "dimension_profile", "contributes_uplift": False,
+            "headline": "Flagged as connectivity, but connectivity barely moved and the motor is at 30.2",
+            "detail": (
+                "The dominant-issue label reads telematics/connectivity degradation, yet connectivity "
+                "only fell from 99% to 83% - sixteen points, the mildest connectivity movement on "
+                "this page. The dimension that actually collapsed is the motor at 30.2, the worst on "
+                "the page, with motor temperature up from 61.0C to 70.6C, alongside battery 45.6. "
+                "The label is produced by a weighted argmax across dimensions, so a moderate score "
+                "on a heavily-weighted axis can outrank a severe one elsewhere."
+            ),
+            "recommended_action": "Dispatch this as a motor inspection, not a telematics job - the label would send the wrong technician.",
+            "note": "Confidence 0.38, the second-lowest on the page, which is consistent with a label the dimensions do not support.",
+        },
+    ],
+    "EV-2W-1192": [
+        {
+            "category": "fleet_worst", "label": "Worst in the fleet on this measure",
+            "severity": "HIGH", "basis": "fleet_correlation", "contributes_uplift": True,
+            "headline": "Range halved, 80.2 km to 35.2 km - the largest loss of any vehicle in the fleet",
+            "detail": (
+                "A 56.1% range loss, the worst of the 8 vehicles in the fleet of 200 showing a "
+                "range-loss signal at all, with consumption up from 41.4 to 72.4 Wh/km. Battery 87.0 "
+                "and motor 94.4 are both healthy and energy efficiency alone is at the 10.0 floor, so "
+                "this is not a worn pack. It also runs 2.1.0, the oldest build - as do three of the "
+                "six worst range losses. Whatever is draining these vehicles is not the new release."
+            ),
+            "recommended_action": "Strip this one down as the worst instance - a mechanism found here should explain the other seven.",
+            "note": "Priority P1 at risk 81.0 while classification is only WATCH, because the loss is concentrated in a single dimension.",
+        },
+    ],
+    "EV-2W-1099": [
+        {
+            "category": "sole_instance", "label": "The only one of its kind in the fleet",
+            "severity": "HIGH", "basis": "fleet_correlation", "contributes_uplift": True,
+            "headline": "The fleet's only vehicle with its battery dimension at the floor - 1 of 200",
+            "detail": (
+                "Battery sits at 10.0, and no other vehicle in the 200-vehicle fleet reaches that "
+                "floor. Battery temperature rose from 35.2C to 50.7C, the highest reading on this "
+                "page, variance from 1.7C to 5.1C, charging duration from 8,549s to 12,163s, with 4 "
+                "error events. Motor 92.8, vehicle performance 100.0 and connectivity 100.0 are all "
+                "intact, so the fault is confined to the pack. It runs 2.1.0, which puts the fleet's "
+                "single worst battery outside the 2.2.3 cohort entirely."
+            ),
+            "recommended_action": "Remove the pack from this vehicle for teardown - a unique failure is worth more diagnostically than another cohort member.",
+            "note": "P3 at risk 55.9 despite the floor score, because only one dimension is affected and the vehicle is still operable.",
+        },
+    ],
+    "EV-2W-1182": [
+        {
+            "category": "age_related_range", "label": "Range loss is not a new-build problem",
+            "severity": "MODERATE", "basis": "fleet_correlation", "contributes_uplift": False,
+            "headline": "Fourth-worst range loss in the fleet, and one of four among those on the oldest build",
+            "detail": (
+                "Range fell from 90.7 km to 58.1 km, a 35.9% loss, with consumption up from 36.7 to "
+                "57.7 Wh/km and only two signals in total - battery 83.0, motor 96.2 and connectivity "
+                "99.6 are all intact, with energy efficiency alone at the 10.0 floor. The pattern "
+                "across the six worst range losses is the useful part: four run 2.1.0, one runs "
+                "2.2.0 and one runs 2.2.3, roughly what the fleet's own build mix would predict. "
+                "Range loss does not sort by release."
+            ),
+            "recommended_action": "Pool all eight range-loss vehicles into one efficiency investigation rather than splitting them across the build reviews.",
+            "note": "The mildest signal set on this page - two signals, no thermal, no error escalation.",
+        },
+    ],
+    "EV-2W-1180": [
+        {
+            "category": "broad_but_shallow", "label": "Six signals, none of them severe",
+            "severity": "LOW", "basis": "signal_breadth", "contributes_uplift": False,
+            "headline": "Degrading on six fronts at once, and still the most operable vehicle on the page",
+            "detail": (
+                "Six signals are moving - battery temperature 34.2C to 43.8C, variance 1.7C to 2.9C, "
+                "charging duration 8,397s to 9,912s, consumption 34.1 to 43.0 Wh/km, motor "
+                "temperature 60.4C to 69.0C and one error event - yet not one of them is extreme. "
+                "Operational stands at 79.1, the highest of the at-risk vehicles here, with vehicle "
+                "performance 97.8 and connectivity 96.1. Compare EV-2W-1038, where a single axis "
+                "collapsed to 13.5: breadth and depth are different problems."
+            ),
+            "recommended_action": "Keep this one in service and re-score next cycle; it is the clearest candidate on the page for watching rather than acting.",
+            "note": "On 2.2.0. P3 at risk 53.4 - it earns its place on the page on breadth alone.",
+        },
+    ],
+    "EV-2W-1027": [
+        {
+            "category": "cohort_completeness", "label": "Every vehicle on this build is P1",
+            "severity": "HIGH", "basis": "firmware_correlation", "contributes_uplift": True,
+            "headline": "All 5 vehicles on firmware 2.2.3 are P1 - and all 5 are on this page",
+            "detail": (
+                "The fleet runs 155 vehicles on 2.1.0, 40 on 2.2.0 and 5 on 2.2.3. Every one of the "
+                "five on 2.2.3 is P1, and all five appear in the top fifteen by risk: this vehicle, "
+                "EV-2W-1038, EV-2W-1112, EV-2W-1144 and EV-2W-1158. No other build comes close to a "
+                "100% rate. On this vehicle connectivity fell from 98% to 41% with offline periods "
+                "from 0% to 39%, putting it at the connectivity floor alongside EV-2W-1112 - two of "
+                "only three vehicles in the fleet to reach it."
+            ),
+            "recommended_action": "Freeze the 2.2.3 rollout now; five for five is enough to stop shipping it, even before the mechanism is known.",
+            "note": "Five vehicles is a small base - decisive for halting a rollout, not for a root cause. See EV-2W-1144 for why the mechanism is still open.",
+        },
+    ],
+    "EV-2W-1038": [
+        {
+            "category": "charging_duration", "label": "It still charges, but it takes half as long again",
+            "severity": "HIGH", "basis": "dimension_profile", "contributes_uplift": True,
+            "headline": "Charging time up 51%, from 8,665s to 13,103s - the pack is costing depot hours",
+            "detail": (
+                "Battery temperature rose from 31.8C to 49.1C and variance from 1.7C to 5.3C, "
+                "dropping the battery dimension to 13.5 while motor 96.6, energy efficiency 98.7 and "
+                "vehicle performance 94.6 stay intact. The consequence that shows up in operations "
+                "rather than in telemetry is the charge time: 8,665 to 13,103 seconds, an extra 74 "
+                "minutes per full charge. Four error events have been logged over the window."
+            ),
+            "recommended_action": "Pull this pack on charge-time alone - the depot cost is already being paid whether or not the thermal fault progresses.",
+            "note": "On 2.2.3. EV-2W-1158 shows the same signature to within a degree; see that card for the pairing.",
+        },
+    ],
+
+    # --- software cohorts: the rest of the risk-ranked first page (2026-11-05) ---
+    # Three groupings carry these: all 3 device_pressure cohorts are LOWRAM on
+    # 4.11.0, all 3 api_degradation cohorts are on 4.11.0 across three different
+    # platforms, and only 2 of the 39 HIGH-device cohorts carry any finding at
+    # all - both Bluetooth. Each card below is one of those groups seen from a
+    # different side.
+    "APP-AND-11-LOWRAM": [
+        {
+            "category": "external_cause", "label": "The app is the victim, not the cause",
+            "severity": "HIGH", "basis": "device_telemetry", "contributes_uplift": True,
+            "headline": "Highest-risk cohort on the page - and it is on the clean release, 4.11.0",
+            "detail": (
+                "Risk 81.2 and P1, yet this cohort runs 4.11.0, the release with no ANR or OOM "
+                "findings anywhere in the fleet. The cause is outside the app: device available "
+                "memory fell from 426 MB to 149 MB, memory pressure rose from 6% to 38%, background "
+                "terminations from 1.84% to 11.05% and thermal throttling from 2% to 9%. Our own "
+                "performance dimension is 98.7 and resources 23.6 - the app is being squeezed, not "
+                "failing. Operational has dropped to 10.6 and swap completion to 91.0% regardless."
+            ),
+            "recommended_action": "Do not open an app defect - reduce the memory footprint for low-RAM devices and raise the device requirements, because the fix here is tolerance, not a bug.",
+            "note": "All 3 device_pressure cohorts in the fleet are LOWRAM, on 4.11.0, in the OTHER manufacturer bucket.",
+        },
+    ],
+    "APP-AND-11-MID-SA": [
+        {
+            "category": "anr_mechanism", "label": "Two full seconds of blocked main thread",
+            "severity": "HIGH", "basis": "performance_trace", "contributes_uplift": True,
+            "headline": "Main thread blocking went from 410 ms to 2,015 ms - that is the ANR, in one number",
+            "detail": (
+                "The performance dimension is at 21.1 and the chain behind it is explicit: main "
+                "thread blocking 410 ms to 2,015 ms, hang time 0.38 s to 1.93 s, frozen frames 0.46% "
+                "to 3.43%, ANR rate 0.08% to 0.28% and force quits 2.06% to 4.83%. Android's ANR "
+                "threshold is 5 s, so at 2 s the cohort is not yet reporting mass ANRs - it is "
+                "reporting users who wait two seconds and give up. Stability is still 85.7 and "
+                "resources 96.1, so nothing is leaking; something is blocking."
+            ),
+            "recommended_action": "Profile the main thread on 4.12.0 and move the blocking work off it - this is a threading defect, not a resource one.",
+            "note": "On 4.12.0. Confidence 0.62 (HIGH band) over 3,351 sessions.",
+        },
+    ],
+    "APP-AND-11-MID-MO": [
+        {
+            "category": "leading_indicator", "label": "Worse on the cause, better on the symptom",
+            "severity": "MODERATE", "basis": "performance_trace", "contributes_uplift": False,
+            "headline": "Blocks the main thread longer than the P1 cohort, 2,751 ms, yet only ranks P2",
+            "detail": (
+                "Main thread blocking is 397 ms to 2,751 ms here against 410 ms to 2,015 ms on "
+                "APP-AND-11-MID-SA, and frozen frames 4.62% against 3.43% - worse on both. It still "
+                "ranks P2 to that cohort's P1, because the downstream ANR rate has not moved enough "
+                "to register and this cohort runs 1,505 sessions against 3,351. The blocking is the "
+                "cause and the ANR rate is the symptom; ranking on the symptom puts the worse "
+                "engineering problem lower on the page."
+            ),
+            "recommended_action": "Fix these two together - the same 4.12.0 main-thread regression is further along here, where it is cheaper to catch.",
+            "note": "Small cohorts move the risk score less for the same defect; read the blocking figure alongside the rank.",
+        },
+    ],
+    "APP-AND-12-LOWRAM": [
+        {
+            "category": "dose_response", "label": "Less pressure, proportionally less damage",
+            "severity": "MODERATE", "basis": "device_telemetry", "contributes_uplift": False,
+            "headline": "Half the memory pressure of APP-AND-11-LOWRAM, and almost exactly half the damage",
+            "detail": (
+                "The two cohorts differ by degree, not kind. Device memory pressure rose to 21% here "
+                "against 38% there; available memory fell to 261 MB against 149 MB; background "
+                "terminations reached 6.45% against 11.05%; thermal throttling 6% against 9%; risk "
+                "68.7 against 81.2. The outcome tracks the input across every pair. A dose-response "
+                "relationship like that is what separates an environmental cause from a coincidence, "
+                "and it is the strongest argument that the device, not the release, is driving both."
+            ),
+            "recommended_action": "Set the low-memory degradation threshold from these two points rather than guessing - they bracket the range where the app stops coping.",
+            "note": "Also on 4.11.0 and also in the OTHER manufacturer bucket. Operational is at the 10.0 floor on both.",
+        },
+    ],
+    "APP-AND-12-LOWRAM-VI": [
+        {
+            "category": "client_clean", "label": "Nothing on the device moved",
+            "severity": "MODERATE", "basis": "api_telemetry", "contributes_uplift": False,
+            "headline": "Every client dimension intact - stability a perfect 100.0 - and the network at the floor",
+            "detail": (
+                "Stability 100.0, performance 95.9, resources 96.8, peripheral 96.2 and operational "
+                "98.1. The only dimension that moved is network, which sits at the 10.0 floor: API "
+                "error rate 1.27% to 6.96%, latency 650 ms to 1,429 ms, timeouts 0.41% to 2.78% and "
+                "retries 2.10% to 7.70%. A client regression cannot leave five dimensions untouched. "
+                "The platform's confidence here is 0.94, the highest of any cohort on this page, "
+                "over 5,924 sessions."
+            ),
+            "recommended_action": "Route this to the backend team with the latency and error series attached - there is no client-side work to schedule.",
+            "note": "All 3 api_degradation cohorts run 4.11.0 and span vivo/Android 12, Xiaomi/Android 11 and Apple/iOS 18 - three platforms, one backend.",
+        },
+    ],
+    "APP-AND-11-LOWRAM-XI": [
+        {
+            "category": "retry_amplification", "label": "The retries are feeding the problem",
+            "severity": "MODERATE", "basis": "api_telemetry", "contributes_uplift": False,
+            "headline": "Retries rose five-fold to 11.18% - the client is now adding load to a failing backend",
+            "detail": (
+                "The worst API numbers of the three affected cohorts: error rate 1.37% to 10.71%, "
+                "latency 656 ms to 1,987 ms, timeouts 0.43% to 4.43%. The figure that matters "
+                "operationally is request retries, 2.18% to 11.18% - a five-fold rise. Each timeout "
+                "produces retries, and the retries arrive at a backend that is already timing out. "
+                "Whatever started this, the retry policy is now part of what sustains it, and that "
+                "part is fixable in the client while the backend work proceeds."
+            ),
+            "recommended_action": "Put exponential backoff with a circuit breaker on this call path - it will not fix the backend, but it stops the client amplifying the outage.",
+            "note": "Same backend finding as APP-AND-12-LOWRAM-VI and APP-IOS-18-MID-AP; this card is about the client's response to it, not the cause.",
+        },
+    ],
+    "APP-AND-11-LOWRAM-SA": [
+        {
+            "category": "own_memory_growth", "label": "This time it is our memory",
+            "severity": "HIGH", "basis": "app_telemetry", "contributes_uplift": True,
+            "headline": "Our own footprint grew 156 MB, 297 to 453 - the opposite of the device-pressure cohorts",
+            "detail": (
+                "Three cohorts on this page are degrading because the device ran out of memory while "
+                "the app's own footprint stayed flat. This is the reverse case: device memory "
+                "pressure barely moved, 6% to 9%, while the application's own footprint rose from "
+                "297 MB to 453 MB and out-of-memory terminations went from 0.17% to 1.35%. Cold "
+                "start slowed from 3,251 ms to 4,093 ms and stability fell to 60.3. The distinction "
+                "decides who owns the fix, and here it is us."
+            ),
+            "recommended_action": "Profile for a leak on 4.12.0 against a 4.11.0 baseline - a 156 MB increase between releases is a defect, not device variance.",
+            "note": "All 3 OOM cohorts in the fleet are LOWRAM on 4.12.0; see APP-AND-15-LOWRAM for the flat-footprint contrast.",
+        },
+    ],
+    "APP-AND-14-HIGH": [
+        {
+            "category": "immunity_has_limits", "label": "High-end devices are differently exposed, not immune",
+            "severity": "MODERATE", "basis": "fleet_correlation", "contributes_uplift": False,
+            "headline": "Only 2 of the 39 HIGH-device cohorts carry any finding - and both are Bluetooth",
+            "detail": (
+                "The fleet's HIGH-device cohorts are untouched by ANR, OOM and device pressure: zero "
+                "of 39. Exactly two carry a finding of any kind, this cohort and APP-IOS-17-HIGH-AP, "
+                "and both are Bluetooth. Hardware headroom protects against memory and scheduling "
+                "problems and does nothing at all for a radio: Bluetooth connect success fell from "
+                "96.4% to 84.8%, GATT errors rose 2.02% to 8.60%, connect latency 3,845 ms to 7,665 "
+                "ms, and swap completion with it, 95.3% to 86.6%."
+            ),
+            "recommended_action": "Do not use device class to scope the Bluetooth investigation - it is the one failure mode a premium handset does not protect against.",
+            "note": "Confidence 0.73 (HIGH band) over 4,399 sessions. The only HIGH-device cohort on this page.",
+        },
+    ],
+    "APP-AND-13-LOWRAM-MO": [
+        {
+            "category": "rate_versus_volume", "label": "Lowest score on the page, most users affected",
+            "severity": "MODERATE", "basis": "exposure_weighting", "contributes_uplift": False,
+            "headline": "Ranks last at risk 45.3, yet produces more OOM terminations than the cohort above it",
+            "detail": (
+                "Its rate is the mildest of the three OOM cohorts - terminations 0.13% to 0.91% "
+                "against APP-AND-11-LOWRAM-SA's 0.17% to 1.35%, footprint up 93 MB against 156 MB - "
+                "and the risk score ranks it accordingly, 45.3 against 61.8. Session volume reverses "
+                "it: 5,024 sessions against 2,518, so roughly 46 terminations here against 34 there. "
+                "The ranking is answering 'which cohort is most broken', which is not the same "
+                "question as 'where are most users being dropped'."
+            ),
+            "recommended_action": "Schedule this with the other two OOM cohorts rather than after them - by absolute user impact it is the largest of the three.",
+            "note": "Stability 55.7, below the higher-ranked SA cohort's 60.3. Rate-based ranking is correct for triage and misleading for impact.",
         },
     ],
 }

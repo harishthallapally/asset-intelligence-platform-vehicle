@@ -37,7 +37,11 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from ai.reference_maintenance import CURATED_INSIGHTS  # noqa: E402
 from backend import repository as R  # noqa: E402
 
-PAGE = 25
+# The UI pages the RISK-SORTED list 15 rows at a time. An earlier version of
+# this script used 25 and the id-ordered lists, and so passed 34/34 while
+# asserting positions in a list the product never shows. Both numbers below are
+# load-bearing; neither was confirmed until the UI was looked at.
+PAGE = 15
 RESULTS: list[tuple[bool, str, str]] = []
 
 
@@ -45,53 +49,42 @@ def check(name: str, ok: bool, detail: str = "") -> None:
     RESULTS.append((bool(ok), name, detail))
 
 
-# The assets these scenarios were written onto, by list. Anything here must be
-# reachable on page 1; that is the whole point of the exercise.
-PAGE1_TARGETS = {
-    "battery": ["BAT01972", "BAT02016", "BAT02153"],
-    "charger": ["QIS018-CHG05", "QIS018-CHG10", "QIS018-CHG02", "QIS017-CHG13"],
-    "vehicle": ["EV-2W-1000", "EV-2W-1010", "EV-2W-1020", "EV-2W-1016", "EV-2W-1011"],
-    "app": ["APP-IOS-18-HIGH-AP", "APP-AND-14-MID-XI", "APP-AND-14-LOWRAM-XI", "APP-AND-13-MID-SA"],
-}
+# Page 1 is defined by the risk-ranked accessor each list is served from, not
+# by a list of ids: ids would have to be re-edited every time the data moves,
+# and the property that actually matters is "whatever is on page 1 has a
+# distinct card", which holds across regeneration.
 LISTS = {
-    "battery": ("battery_id", R.list_batteries),
-    "charger": ("charger_uid", R.list_charger_scores),
-    "vehicle": ("asset_id", R.list_vehicles),
-    "app": ("asset_id", R.list_apps),
+    "battery": ("battery_id", R.list_batteries, R.get_battery_risk_list, R.get_battery_detail),
+    "charger": ("charger_uid", R.list_charger_scores, R.list_charger_scores, R.get_charger_detail),
+    "vehicle": ("asset_id", R.list_vehicles, R.get_vehicle_risk_list, R.get_vehicle_detail),
+    "app": ("asset_id", R.list_apps, R.get_app_risk_list, R.get_app_detail),
 }
 BASELINE_P1 = {"battery": 3, "charger": 3, "vehicle": 11, "app": 5, "station": 8}
 
 
 def main() -> int:
-    # ---------- 1. position ----------
-    for kind, targets in PAGE1_TARGETS.items():
-        key, fn = LISTS[kind]
-        ids = [str(r[key]) for r in fn()]
-        pos = {a: ids.index(a) + 1 for a in targets if a in ids}
-        off = {a: p for a, p in pos.items() if p > PAGE}
-        missing = [a for a in targets if a not in pos]
-        check(
-            f"{kind}: all new scenario assets on page 1",
-            not off and not missing,
-            f"positions {sorted(pos.values())}"
-            + (f" | OFF page 1: {off}" if off else "")
-            + (f" | missing: {missing}" if missing else ""),
-        )
-
-    # every curated asset is served at least one insight card
-    for kind, (key, fn) in LISTS.items():
-        rows = fn(insights_only=True)
-        got = {str(r[key]) for r in rows}
-        want = {a for a in CURATED_INSIGHTS if a in {str(r[key]) for r in fn()}}
-        check(
-            f"{kind}: insights_only returns every curated asset, inside one page",
-            want <= got and len(rows) <= PAGE,
-            f"{len(rows)} rows, {len(want)} curated expected, missing {sorted(want - got) or 'none'}",
-        )
+    # ---------- 1. every row of page 1 carries a distinct card ----------
+    for kind, (key, listfn, rankfn, detailfn) in LISTS.items():
+        top = [str(r[key]) for r in rankfn()][:PAGE]
+        heads, blank = {}, []
+        for a in top:
+            ins = (detailfn(a) or {}).get("ai_insights") or []
+            (heads.__setitem__(a, ins[0]["headline"]) if ins else blank.append(a))
+        check(f"{kind}: every row on page 1 has a card", not blank,
+              f"{len(top) - len(blank)}/{len(top)} filled"
+              + (f" | blank: {blank}" if blank else ""))
+        dupes = [h for h in set(heads.values()) if list(heads.values()).count(h) > 1]
+        check(f"{kind}: no two rows on page 1 share a headline", not dupes,
+              f"{len(set(heads.values()))}/{len(heads)} distinct"
+              + (f" | repeated: {dupes}" if dupes else ""))
+        cats = [(detailfn(a) or {}).get("ai_insights", [{}])[0].get("category") for a in heads]
+        check(f"{kind}: page 1 spans several scenario categories",
+              len(set(cats)) >= max(4, len(cats) // 2),
+              f"{len(set(cats))} distinct categories across {len(cats)} cards")
 
     # ---------- 2. priorities untouched ----------
-    for kind, (key, fn) in LISTS.items():
-        n = sum(1 for r in fn() if r.get("priority") == "P1")
+    for kind, (key, listfn, rankfn, detailfn) in LISTS.items():
+        n = sum(1 for r in listfn() if r.get("priority") == "P1")
         check(f"{kind}: P1 count unchanged", n == BASELINE_P1[kind],
               f"{n} (baseline {BASELINE_P1[kind]})")
     n = sum(1 for r in R.list_station_scores() if r.get("priority") == "P1")
@@ -221,6 +214,92 @@ def main() -> int:
     check("app: both Xiaomi LOWRAM cohorts on 4.12.0 are healthy",
           len(xi) == 2 and all(d.get("health_classification") == "HEALTHY" for _, d in xi),
           str([(i, d.get("health_classification")) for i, d in xi]))
+
+    # ---------- 7. claims added with the page-1 cards (2026-11-05) ----------
+    v223 = [a for a, d in det.items() if d.get("firmware_version") == "2.2.3"]
+    check("vehicle: the 2.2.3 cohort is 5 vehicles and all 5 are P1",
+          len(v223) == 5 and all(det[a].get("priority") == "P1" for a in v223),
+          f"{len(v223)} vehicles: {sorted(v223)}")
+    vtop = [str(v["asset_id"]) for v in R.get_vehicle_risk_list()][:PAGE]
+    check("vehicle: all 5 of the 2.2.3 cohort are on page 1",
+          set(v223) <= set(vtop), f"on page 1: {sorted(set(v223) & set(vtop))}")
+
+    bfloor = [a for a, d in det.items() if (d.get("dimension_scores") or {}).get("battery", 100) <= 10.0]
+    check("vehicle: exactly 1 of 200 has its battery dimension at the floor",
+          len(bfloor) == 1 and bfloor[0] == "EV-2W-1099" and len(det) == 200,
+          f"{len(bfloor)} of {len(det)}: {bfloor}")
+    cfloor = [a for a, d in det.items() if (d.get("dimension_scores") or {}).get("connectivity", 100) <= 10.0]
+    check("vehicle: 3 of 200 are at the connectivity floor", len(cfloor) == 3,
+          f"{len(cfloor)}: {sorted(cfloor)}")
+
+    import re as _re
+    rl = []
+    for a, d in det.items():
+        for s in (d.get("detected_signals") or []):
+            m = _re.search(r"Range estimate decreased from ([\d.]+) km to ([\d.]+) km", s)
+            if m:
+                f0, t0 = float(m.group(1)), float(m.group(2))
+                rl.append((round(100 * (f0 - t0) / f0, 1), a))
+    rl.sort(reverse=True)
+    check("vehicle: 8 range-loss vehicles, EV-2W-1192 worst at -56.1%, EV-2W-1182 fourth",
+          len(rl) == 8 and rl[0] == (56.1, "EV-2W-1192") and rl[3][1] == "EV-2W-1182",
+          f"{len(rl)} vehicles, worst {rl[0]}, fourth {rl[3]}")
+    check("vehicle: 4 of the 6 worst range losses are on 2.1.0",
+          sum(1 for _, a in rl[:6] if det[a].get("firmware_version") == "2.1.0") == 4,
+          str([(a, det[a].get("firmware_version")) for _, a in rl[:6]]))
+
+    hb = R._safe_load("battery_health_scores")
+    check("battery: 8 of 3,124 packs at the thermal floor",
+          int((hb["thermal_score"] <= 10.0).sum()) == 8,
+          f"{int((hb['thermal_score'] <= 10.0).sum())} of {len(hb)}")
+
+    hc = R._safe_load("charger_health_scores")
+    for col, want, label in (("thermal_score", 2, "thermal"),
+                             ("reliability_score", 10, "reliability"),
+                             ("efficiency_score", 95, "efficiency")):
+        got = int((hc[col] <= 10.0).sum())
+        check(f"charger: {want} of 384 units at the {label} floor",
+              got == want and len(hc) == 384, f"{got} of {len(hc)}")
+
+    q26 = {u: R.get_charger_detail(u) for u in
+           sorted(str(c["charger_uid"]) for c in ch if str(c["charger_uid"]).startswith("QIS026-"))}
+    cls = {u: next(c for c in ch if str(c["charger_uid"]) == u).get("health_classification") for u in q26}
+    old = [u for u in q26 if q26[u].get("firmware_version") == "1.4.2"]
+    new = [u for u in q26 if q26[u].get("firmware_version") == "1.5.0"]
+    check("charger: QIS026 has 13 units on 1.4.2 with none AT_RISK and 2 on 1.5.0 with both AT_RISK",
+          len(old) == 13 and len(new) == 2
+          and not any(cls[u] == "AT_RISK" for u in old)
+          and all(cls[u] == "AT_RISK" for u in new),
+          f"1.4.2: {len(old)} ({sorted({cls[u] for u in old})}), 1.5.0: {len(new)} ({sorted({cls[u] for u in new})})")
+
+    adet = {a: d for a, d in apps}
+    for code, want, label in (("device_pressure", 3, "device-pressure"),
+                              ("api_degradation", 3, "API-degradation"),
+                              ("memory_oom", 3, "OOM")):
+        g = [a for a, d in adet.items() if d.get("likely_issue_code") == code]
+        check(f"app: {want} {label} cohorts fleet-wide", len(g) == want, f"{len(g)}: {sorted(g)}")
+    dp = [a for a, d in adet.items() if d.get("likely_issue_code") == "device_pressure"]
+    check("app: all device-pressure cohorts are LOWRAM on 4.11.0",
+          all(adet[a].get("device_class") == "LOWRAM"
+              and adet[a].get("firmware_version") == "4.11.0" for a in dp),
+          str([(a, adet[a].get("device_class"), adet[a].get("firmware_version")) for a in sorted(dp)]))
+    ap = [a for a, d in adet.items() if d.get("likely_issue_code") == "api_degradation"]
+    check("app: all API-degradation cohorts are on 4.11.0",
+          all(adet[a].get("firmware_version") == "4.11.0" for a in ap), f"{sorted(ap)}")
+    hi = [a for a, d in adet.items() if d.get("device_class") == "HIGH"]
+    hif = [a for a in hi if adet[a].get("likely_issue_code")]
+    check("app: only 2 of 39 HIGH cohorts carry a finding, both Bluetooth",
+          len(hi) == 39 and len(hif) == 2
+          and {adet[a].get("likely_issue_code") for a in hif} == {"ble_degradation"},
+          f"{len(hif)} of {len(hi)}: {sorted(hif)}")
+
+    arows = {a["asset_id"]: a for a in R.list_apps()}
+    mo, sa = arows.get("APP-AND-13-LOWRAM-MO", {}), arows.get("APP-AND-11-LOWRAM-SA", {})
+    check("app: APP-AND-13-LOWRAM-MO has twice the sessions and a lower risk than the SA cohort",
+          (mo.get("window_sessions"), sa.get("window_sessions")) == (5024.0, 2518.0)
+          and mo.get("risk_score", 99) < sa.get("risk_score", 0),
+          f"MO {mo.get('window_sessions')} sess / risk {mo.get('risk_score')}, "
+          f"SA {sa.get('window_sessions')} sess / risk {sa.get('risk_score')}")
 
     # ---------- report ----------
     width = max(len(n) for _, n, _ in RESULTS) + 2
