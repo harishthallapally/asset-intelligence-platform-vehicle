@@ -79,14 +79,14 @@ from ai.ingestion.schemas import resolve_dataset_file  # noqa: E402
 from backend.config import settings  # noqa: E402
 
 # Kept identical to the QIS and 2W EV generators.
-DATE_START = pd.Timestamp("2026-07-14 19:00:00")
+DATE_START = pd.Timestamp("2026-08-04 19:00:00")
 WINDOW_DAYS = 91
 DEGRADE_WINDOW_DAYS = 10
 # The last reading must land on the same wall-clock instant every other asset
 # type ends on, because ai/features/baselines.py presents that timestamp as the
 # dashboard's scored_at (AS_OF_TIME_OF_DAY = 16:00). A software asset two hours
 # ahead of the fleet would put the whole demo on two different "as of" times.
-WINDOW_END = DATE_START + pd.Timedelta(days=WINDOW_DAYS) - pd.Timedelta(hours=3)  # 2026-10-13 16:00
+WINDOW_END = DATE_START + pd.Timedelta(days=WINDOW_DAYS) - pd.Timedelta(hours=3)  # 2026-11-03 16:00
 
 # Android rollup bucket size. Six hours is §19.4's stability detection window,
 # which is the finest granularity anything downstream actually consumes - see
