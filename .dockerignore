@@ -8,11 +8,18 @@ __pycache__
 data/processed
 # Full-size local dev dataset (429MB raw, ~1.2M rows/table) - OOM-killed a
 # 1GB Railway container even after the ai/ingestion CSV_DTYPES memory fix.
-# data/raw_datasets/multi_station_cloud (90-minute interval instead of 40,
-# ~192MB) is what ships in a deployed image instead - see
-# scripts/generate_multi_station_dataset.py's module docstring.
+# data/raw_datasets/multi_station_cloud (90-minute interval instead of 40)
+# is what a deployed image uses instead - generated at build time, see the
+# Dockerfile and the note at the bottom of this file.
 data/raw_datasets/multi_station
 docs/sample_data
 docs/pitch
 *.docx
 ~$*
+
+# Generated at image-build time by the three scripts/generate_*.py (see the
+# Dockerfile) instead of being shipped. It is 39MB gzipped, which on its own
+# exceeds what Railway's Cloudflare-fronted deploy endpoint will accept in one
+# request. Still committed to git - local development and the validation
+# scripts read it directly, and it is the record of what was verified.
+data/raw_datasets/multi_station_cloud

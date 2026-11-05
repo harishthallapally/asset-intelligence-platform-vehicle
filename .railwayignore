@@ -22,3 +22,10 @@ data/raw_datasets/multi_station
 docs
 *.docx
 ~$*
+
+# Generated at image-build time by the three scripts/generate_*.py (see the
+# Dockerfile) instead of being shipped. It is 39MB gzipped, which on its own
+# exceeds what Railway's Cloudflare-fronted deploy endpoint will accept in one
+# request. Still committed to git - local development and the validation
+# scripts read it directly, and it is the record of what was verified.
+data/raw_datasets/multi_station_cloud

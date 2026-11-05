@@ -37,6 +37,28 @@ RUN pip install --no-cache-dir -r requirements.txt
 
 COPY . .
 
+# The demo dataset is synthetic and fully deterministic - seed 42 and a fixed
+# DATE_START in all three generators - so the image GENERATES it rather than
+# receiving it in the deploy upload. Railway's deploy endpoint sits behind
+# Cloudflare, which aborts any request that has not completed in ~100s; at the
+# ~290KB/s this link sustains that caps an upload at roughly 29MB, and
+# multi_station_cloud alone is 39MB gzipped. Seven `railway up` attempts died
+# that way (HTTP 524) before this. Generating here costs ~30s of build time and
+# takes the dataset out of the upload entirely: 44.4MB -> 6.6MB.
+#
+# Order matters: the vehicle and app generators both read station ids out of
+# station_dock_master.csv.gz, so the QIS generator has to run first. The QIS
+# generator creates the dataset directory itself, which is why .dockerignore
+# can exclude it outright.
+#
+# Verified before this landed: all 13 files come out byte-identical (sha256 of
+# the decompressed contents) to the ones committed under
+# data/raw_datasets/multi_station_cloud, so the deployed demo is the same
+# dataset that was validated, not a re-roll of it.
+RUN python3 scripts/generate_multi_station_dataset.py --cloud \
+ && python3 scripts/generate_vehicle_dataset.py \
+ && python3 scripts/generate_app_dataset.py
+
 RUN python3 scripts/bootstrap.py
 
 # Most platforms (Render, Railway, Cloud Run, ...) inject PORT at runtime.
