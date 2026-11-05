@@ -113,6 +113,14 @@ class BatterySummary(BaseModel):
     likely_issue: str | None = None
     prediction_window: str | None = None
     scored_at: str | None = None  # when this row's score was last computed
+    # True when this asset carries a curated scenario or an incident-derived
+    # pattern - the findings worth singling out, not the always-computed
+    # overlay every station gets. Lets a list badge the rows worth opening,
+    # and pairs with the `insights_only` filter on the list endpoint. See
+    # repository._insight_asset_ids() (and list_station_scores() for how
+    # stations, whose overlay is universal, are scoped to the same meaning).
+    has_insights: bool = False
+
 
 
 class BatteryDimensionScores(BaseModel):
@@ -396,6 +404,14 @@ class ChargerStatus(BaseModel):
     likely_issue: str | None = None
     prediction_window: str | None = None
     scored_at: str | None = None
+    # True when this asset carries a curated scenario or an incident-derived
+    # pattern - the findings worth singling out, not the always-computed
+    # overlay every station gets. Lets a list badge the rows worth opening,
+    # and pairs with the `insights_only` filter on the list endpoint. See
+    # repository._insight_asset_ids() (and list_station_scores() for how
+    # stations, whose overlay is universal, are scoped to the same meaning).
+    has_insights: bool = False
+
 
 
 class ChargersSummary(BaseModel):
@@ -514,6 +530,14 @@ class StationScoreSummary(BaseModel):
     composite_prediction_window: str | None = None
     composite_escalated: bool = False
     uplift_reasons: list[str] = []
+    # True when this asset carries a curated scenario or an incident-derived
+    # pattern - the findings worth singling out, not the always-computed
+    # overlay every station gets. Lets a list badge the rows worth opening,
+    # and pairs with the `insights_only` filter on the list endpoint. See
+    # repository._insight_asset_ids() (and list_station_scores() for how
+    # stations, whose overlay is universal, are scoped to the same meaning).
+    has_insights: bool = False
+
 
 
 class StationScoreDetail(StationScoreSummary):
@@ -763,6 +787,14 @@ class ChargerScoreSummary(BaseModel):
     likely_issue: str | None = None
     prediction_window: str | None = None
     scored_at: str | None = None
+    # True when this asset carries a curated scenario or an incident-derived
+    # pattern - the findings worth singling out, not the always-computed
+    # overlay every station gets. Lets a list badge the rows worth opening,
+    # and pairs with the `insights_only` filter on the list endpoint. See
+    # repository._insight_asset_ids() (and list_station_scores() for how
+    # stations, whose overlay is universal, are scoped to the same meaning).
+    has_insights: bool = False
+
 
 
 class ChargerScoreDetail(ChargerScoreSummary):
@@ -902,6 +934,14 @@ class VehicleSummary(BaseModel):
     prediction_window: str | None = None
     scored_at: str | None = None
     battery_warranty_status: str | None = None  # IN_WARRANTY | EXPIRING_SOON | EXPIRED
+    # True when this asset carries a curated scenario or an incident-derived
+    # pattern - the findings worth singling out, not the always-computed
+    # overlay every station gets. Lets a list badge the rows worth opening,
+    # and pairs with the `insights_only` filter on the list endpoint. See
+    # repository._insight_asset_ids() (and list_station_scores() for how
+    # stations, whose overlay is universal, are scoped to the same meaning).
+    has_insights: bool = False
+
 
 
 class BatteryWarranty(BaseModel):
@@ -1099,6 +1139,14 @@ class AppSummary(BaseModel):
     top_exit_screen: str | None = None
     top_exit_reason: str | None = None
     scored_at: str | None = None
+    # True when this asset carries a curated scenario or an incident-derived
+    # pattern - the findings worth singling out, not the always-computed
+    # overlay every station gets. Lets a list badge the rows worth opening,
+    # and pairs with the `insights_only` filter on the list endpoint. See
+    # repository._insight_asset_ids() (and list_station_scores() for how
+    # stations, whose overlay is universal, are scoped to the same meaning).
+    has_insights: bool = False
+
 
 
 class AppDimensionScores(BaseModel):
@@ -1142,6 +1190,10 @@ class AppDetail(AppSummary):
     risk_note: str | None = None
     exit_breakdown: AppExitBreakdown | None = None
     telemetry_profile: list[str] = []
+    # Curated scenarios only - a cohort has no service log, so unlike the
+    # battery/charger/vehicle details this never carries incident-derived
+    # findings. See get_app_detail().
+    ai_insights: list[AIInsight] = []
 
 
 class AppTrendPoint(BaseModel):

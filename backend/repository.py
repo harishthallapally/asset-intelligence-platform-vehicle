@@ -33,7 +33,13 @@ from ai.engines.field_actions import create_field_action, list_field_actions
 from ai.engines.scoring_utils import classify_health
 from ai.engines.maintenance_due import compute_maintenance_status
 from ai.engines.recurrence_risk import build_incident_insights, compute_recurrence_alerts
-from ai.reference_maintenance import asset_incidents_for, curated_insights_for
+from ai.reference_maintenance import (
+    ASSET_INCIDENTS,
+    CURATED_INSIGHTS,
+    STATION_INCIDENTS,
+    asset_incidents_for,
+    curated_insights_for,
+)
 from ai.engines.regional_connectivity import compute_regional_connectivity
 from ai.engines.seasonal_risk import compute_seasonal_alerts
 from ai.engines.station_insights import (
@@ -250,6 +256,93 @@ def _asset_incident_insights(asset_id: str, subject: str) -> list[dict]:
     # Curated scenarios lead (they carry the operational story), incident-derived
     # patterns follow.
     return curated + derived
+
+
+def _insight_subject(asset_id: str) -> str:
+    """Map an asset id onto the `subject` word build_incident_insights() uses
+    when it phrases a derived finding. Only the seven ASSET_INCIDENTS ids ever
+    reach that builder, and none of them is a software cohort, so an APP- id
+    resolving to "app" here is never actually used for wording - it is spelled
+    out rather than left to fall through, so a future app incident does not
+    silently get described as a vehicle."""
+    if asset_id.startswith("BAT"):
+        return "battery"
+    if "-CHG" in asset_id:
+        return "charger"
+    if asset_id.startswith("APP-"):
+        return "app"
+    return "vehicle"
+
+
+# Curated ids that name a station rather than a unit inside one. Stations are
+# the one asset type whose ids carry no type prefix, so they are identified by
+# elimination against the four that do.
+_CURATED_STATION_IDS = frozenset(
+    k
+    for k in CURATED_INSIGHTS
+    if not (k.startswith(("BAT", "EV-2W", "APP-")) or "-CHG" in k)
+)
+
+
+def _insight_asset_ids() -> frozenset[str]:
+    """Ids whose Asset 360 panel actually renders at least one AI-Insight card.
+
+    Backs the `has_insights` field and the `insights_only` filter that every
+    list endpoint now takes. The scenarios are the demo's substance, but before
+    this they could only be reached by paging: 21 of the 41 curated assets sit
+    past the first page of their own list, and 7 of those are DELIBERATELY
+    low-risk or unscored - the release_not_implicated control (risk 4.5), a
+    lapsed-warranty charger (5.7), a never-reported charger, two P4 chargers
+    whose insights carry contributes_uplift=False, and a NOT_SCORED cohort.
+    No risk ordering can pull those onto a first page without presenting them
+    as urgent, which is the opposite of what each was written to demonstrate.
+    An explicit filter surfaces all of them without lying about any of them.
+
+    Candidates are only the hand-authored ids plus the ones carrying incident
+    history - 48 in all - so this runs the real insight builder per candidate
+    instead of trusting dict membership. The distinction is load-bearing: an
+    ASSET_INCIDENTS entry does NOT guarantee a card. build_incident_insights()
+    applies the published thresholds (MIN_INCIDENTS_FOR_RATE,
+    MIN_YEARS_FOR_SEASONAL, MAX_GAP_VARIATION) and correctly returns [] for a
+    history too thin or too dispersed to support a claim - QIS018-CHG07 is the
+    one id here with incidents but no curated entry, and whether it yields a
+    card is the engine's call, not this function's.
+
+    Memoized on asset_master's mtime, matching the other derived caches: the
+    derived half is judged against the fleet's latest data date
+    (_asset_warranty_asof reads last_seen off that table), so a demo reset that
+    rewrites it must re-derive rather than serve a stale set.
+    """
+
+    def build() -> frozenset[str]:
+        candidates = set(CURATED_INSIGHTS) | set(ASSET_INCIDENTS)
+        return frozenset(
+            asset_id
+            for asset_id in candidates
+            if _asset_incident_insights(asset_id, _insight_subject(asset_id))
+        )
+
+    return _memoize_derived("insight_asset_ids", ["asset_master"], build)
+
+
+def _with_insight_flag(
+    rows: list[dict], key: str, insights_only: bool = False
+) -> list[dict]:
+    """Stamp `has_insights` on every row of a list response, and drop the rows
+    without one when `insights_only` is set.
+
+    Deliberately applied AFTER the per-type column projection and any sort, so
+    it never participates in ordering: the flag is a property of the asset, not
+    a ranking signal, and the default order of every list is left exactly as it
+    was. Stations do not use this - their insights come from the separate
+    station overlay, so list_station_scores() derives the same field from the
+    counts _attach_station_insights() already puts on each row."""
+    ids = _insight_asset_ids()
+    for row in rows:
+        row["has_insights"] = str(row.get(key) or "") in ids
+    if insights_only:
+        return [row for row in rows if row["has_insights"]]
+    return rows
 
 
 def _stable_seed(unit_id: str) -> int:
@@ -1085,6 +1178,18 @@ def get_battery_overview() -> pd.DataFrame:
             for bid in df["battery_id"].unique()
         }
     )
+    # Item 30: a small cohort moved to BMS 2.2.1, which shows post-update
+    # degradation (see CURATED_INSIGHTS["BAT02049"]). Same mechanism and the
+    # same reason as VEHICLE_FIRMWARE_OVERRIDE's 2.2.3 cohort: applied at read
+    # time so the registry, the detail panel and the firmware rollups all
+    # agree, and so the curated claim is checkable against the API rather than
+    # just asserted in prose.
+    #
+    # Every pack here is ALREADY degraded on its own telemetry - this does not
+    # make any pack look worse than the data says. It only labels four
+    # existing failures as sharing a build, which is what makes "no install of
+    # 2.2.1 is healthy" a true statement about the fleet.
+    fw.update(pd.Series(BATTERY_FIRMWARE_OVERRIDE))
     reg = _unit_registry_frame(df["battery_id"], fw)
     if not reg.empty:
         df = df.merge(reg, left_on="battery_id", right_index=True, how="left")
@@ -1097,7 +1202,11 @@ def get_battery_overview() -> pd.DataFrame:
     return df
 
 
-def list_batteries(classification: str | None = None, risk_category: str | None = None) -> list[dict]:
+def list_batteries(
+    classification: str | None = None,
+    risk_category: str | None = None,
+    insights_only: bool = False,
+) -> list[dict]:
     df = get_battery_overview()
     if df.empty:
         return []
@@ -1107,7 +1216,7 @@ def list_batteries(classification: str | None = None, risk_category: str | None 
         df = df[df["risk_category"] == risk_category.upper()]
 
     cols = [c for c in BATTERY_SUMMARY_COLUMNS if c in df.columns]
-    return _records(df[cols])
+    return _with_insight_flag(_records(df[cols]), "battery_id", insights_only)
 
 
 def get_battery_detail(battery_id: str) -> dict | None:
@@ -1323,7 +1432,7 @@ def _build_charger_status() -> pd.DataFrame:
     return df[["charger_id", "dock_id", "station_id", "online", "faulty", "last_seen"]]
 
 
-def list_chargers() -> list[dict]:
+def list_chargers(insights_only: bool = False) -> list[dict]:
     """Raw comms/fault state per registered charger, PLUS that charger's own
     predictive score (ai/engines/charger_*.py) so a consumer does not have to
     call /chargers/scores separately and join.
@@ -1338,7 +1447,7 @@ def list_chargers() -> list[dict]:
 
     scores = get_charger_scores_overview()
     if scores.empty:
-        return _records(status)
+        return _with_insight_flag(_records(status), "charger_uid", insights_only)
 
     score_cols = [
         c
@@ -1350,7 +1459,7 @@ def list_chargers() -> list[dict]:
         on=["station_id", "charger_id"],
         how="left",
     )
-    return _records(df)
+    return _with_insight_flag(_records(df), "charger_uid", insights_only)
 
 
 def get_chargers_summary() -> dict:
@@ -1522,12 +1631,26 @@ def get_station_scores_overview() -> pd.DataFrame:
     return df
 
 
-def list_station_scores() -> list[dict]:
+def list_station_scores(insights_only: bool = False) -> list[dict]:
     df = get_station_scores_overview()
     if df.empty:
         return []
     cols = [c for c in STATION_SCORE_COLUMNS if c in df.columns]
-    return [_attach_station_insights(r, include_insights=False) for r in _records(df[cols])]
+    rows = [_attach_station_insights(r, include_insights=False) for r in _records(df[cols])]
+    # Stations bypass _with_insight_flag and do NOT derive this from
+    # insight_count. The station overlay computes findings for EVERY station
+    # from live signals (maintenance status, recurrence, climate), so a
+    # count-based flag is True for all 26 and filters nothing - measured, not
+    # assumed. `has_insights` therefore carries the same meaning here as on the
+    # other four asset types: a hand-authored scenario or an incident-derived
+    # pattern, which is the set worth singling out. That is the 8 stations in
+    # STATION_INCIDENTS, a superset of the two curated ones (QIS006, QIS009).
+    station_ids = set(STATION_INCIDENTS) | _CURATED_STATION_IDS
+    for row in rows:
+        row["has_insights"] = str(row.get("station_id") or "") in station_ids
+    if insights_only:
+        rows = [row for row in rows if row["has_insights"]]
+    return rows
 
 
 def get_station_detail(station_id: str, include_context: bool = False) -> dict | None:
@@ -2554,13 +2677,13 @@ def get_charger_scores_overview() -> pd.DataFrame:
     return df
 
 
-def list_charger_scores() -> list[dict]:
+def list_charger_scores(insights_only: bool = False) -> list[dict]:
     df = get_charger_scores_overview()
     if df.empty:
         return []
     cols = [c for c in CHARGER_SCORE_COLUMNS if c in df.columns]
     df = df.sort_values("risk_score", ascending=False, na_position="last")
-    return _records(df[cols])
+    return _with_insight_flag(_records(df[cols]), "charger_uid", insights_only)
 
 
 def get_charger_detail(charger_uid: str) -> dict | None:
@@ -2906,6 +3029,14 @@ VEHICLE_STALE_DAYS = 2
 # Item 3: a small cohort updated to the latest software (2.2.3), which shows
 # post-update abnormal behaviour (see CURATED_INSIGHTS). Overridden at read
 # time so the registry, the detail and the firmware-risk rollup all agree.
+BATTERY_FIRMWARE_OVERRIDE = {
+    "BAT02049": "2.2.1",
+    "BAT01972": "2.2.1",
+    "BAT02016": "2.2.1",
+    "BAT02153": "2.2.1",
+}
+
+
 VEHICLE_FIRMWARE_OVERRIDE = {
     "EV-2W-1112": "2.2.3",
     "EV-2W-1027": "2.2.3",
@@ -3153,6 +3284,7 @@ def list_vehicles(
     issue_code: str | None = None,
     status: str | None = None,
     warranty_status: str | None = None,
+    insights_only: bool = False,
 ) -> list[dict]:
     """§15's filter set at vehicle granularity - Location, Health, Risk,
     Priority, Issue Type and Status, plus the vehicle class and battery
@@ -3180,7 +3312,7 @@ def list_vehicles(
         df = df[df["location"].fillna("").str.contains(location, case=False, na=False)]
 
     cols = [c for c in VEHICLE_SUMMARY_COLUMNS if c in df.columns]
-    return _records(df[cols])
+    return _with_insight_flag(_records(df[cols]), "asset_id", insights_only)
 
 
 def get_vehicle_risk_list(sort_by: str = "risk", order: str = "desc", limit: int | None = None) -> list[dict]:
@@ -3570,6 +3702,7 @@ def list_apps(
     issue_code: str | None = None,
     scenario_id: str | None = None,
     scored_only: bool = False,
+    insights_only: bool = False,
 ) -> list[dict]:
     """§24's filter set at cohort granularity - the shared Health / Risk /
     Priority / Issue / Location filters, plus the four that only mean something
@@ -3605,7 +3738,7 @@ def list_apps(
         df = df[df["risk_score"].notna()]
 
     cols = [c for c in APP_SUMMARY_COLUMNS if c in df.columns]
-    return _records(df[cols])
+    return _with_insight_flag(_records(df[cols]), "asset_id", insights_only)
 
 
 def get_app_fleet_summary() -> dict:
@@ -3740,6 +3873,14 @@ def get_app_detail(asset_id: str) -> dict | None:
         detail["suggested_checks"] = []
 
     detail["exit_breakdown"] = get_app_exit_breakdown(asset_id)
+    # Curated AI-Insight scenarios for software cohorts. Deliberately NOT
+    # _asset_incident_insights(): that helper also layers on incident history
+    # from ASSET_INCIDENTS, and a cohort is not a physical unit - it has no
+    # service log, no downtime hours and no season, so the frequent-failure and
+    # seasonal-recurrence derivations would be meaningless here. Software gets
+    # the curated half only, which is where the release / station / cross-app
+    # stories live.
+    detail["ai_insights"] = curated_insights_for(asset_id)
     detail["telemetry_profile"] = [
         "crash_rate", "anr_rate", "oom_rate", "cold_start_p95_ms",
         "main_thread_block_p95_ms", "frozen_frame_rate", "peak_rss_mb_p95",

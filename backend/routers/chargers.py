@@ -34,8 +34,10 @@ router = APIRouter(prefix="/chargers", tags=["chargers"])
 
 
 @router.get("", response_model=list[ChargerStatus])
-def list_chargers():
-    return repository.list_chargers()
+def list_chargers(
+    insights_only: bool = Query(False, description="Return only assets carrying a curated scenario or incident-derived pattern"),
+):
+    return repository.list_chargers(insights_only=insights_only)
 
 
 @router.get("/summary", response_model=ChargersSummary)
@@ -44,11 +46,13 @@ def chargers_summary():
 
 
 @router.get("/scores", response_model=list[ChargerScoreSummary])
-def list_charger_scores():
+def list_charger_scores(
+    insights_only: bool = Query(False, description="Return only assets carrying a curated scenario or incident-derived pattern"),
+):
     """Every registered charger, risk-ranked. Includes chargers that have
     never reported (score fields null, `online` false) - they are offline,
     not absent."""
-    return repository.list_charger_scores()
+    return repository.list_charger_scores(insights_only=insights_only)
 
 
 @router.get("/risk/top", response_model=list[ChargerScoreSummary])

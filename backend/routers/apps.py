@@ -56,6 +56,7 @@ def list_apps(
     issue_code: str | None = Query(None, description="likely_issue_code, e.g. anr_blocking"),
     scenario_id: str | None = Query(None, description="APP-01 .. APP-05"),
     scored_only: bool = Query(False, description="Exclude cohorts below the §19.3 exposure floor"),
+    insights_only: bool = Query(False, description="Return only assets carrying a curated scenario or incident-derived pattern"),
 ):
     """§24's filter set at cohort granularity, plus the four filters that only
     mean something for software: platform, device class, device brand and
@@ -76,6 +77,7 @@ def list_apps(
         issue_code=issue_code,
         scenario_id=scenario_id,
         scored_only=scored_only,
+        insights_only=insights_only,
     )
 
 

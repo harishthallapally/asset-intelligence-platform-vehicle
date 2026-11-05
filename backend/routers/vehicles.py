@@ -38,6 +38,7 @@ def list_vehicles(
     issue_code: str | None = Query(None, description="likely_issue_code, e.g. battery_thermal"),
     status: str | None = Query(None, description="Registry lifecycle status, e.g. ACTIVE"),
     warranty_status: str | None = Query(None, description="Battery warranty: IN_WARRANTY | EXPIRING_SOON | EXPIRED"),
+    insights_only: bool = Query(False, description="Return only assets carrying a curated scenario or incident-derived pattern"),
 ):
     """§15's filter set - Location, Health, Risk, Priority, Issue Type and
     Status - at vehicle granularity, plus battery warranty status."""
@@ -50,6 +51,7 @@ def list_vehicles(
         issue_code=issue_code,
         status=status,
         warranty_status=warranty_status,
+        insights_only=insights_only,
     )
 
 

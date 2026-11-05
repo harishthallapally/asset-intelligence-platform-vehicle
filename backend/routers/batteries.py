@@ -32,8 +32,13 @@ router = APIRouter(prefix="/batteries", tags=["batteries"])
 def list_batteries(
     classification: str | None = Query(None, description="Filter by health classification, e.g. AT_RISK"),
     risk_category: str | None = Query(None, description="Filter by risk category, e.g. HIGH"),
+    insights_only: bool = Query(False, description="Return only assets carrying a curated scenario or incident-derived pattern"),
 ):
-    return repository.list_batteries(classification=classification, risk_category=risk_category)
+    return repository.list_batteries(
+        classification=classification,
+        risk_category=risk_category,
+        insights_only=insights_only,
+    )
 
 
 @router.get("/summary", response_model=BatteryFleetSummary)

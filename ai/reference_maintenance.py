@@ -236,6 +236,52 @@ ASSET_INCIDENTS: dict[str, list[dict]] = {
         {"date": "2026-08-28", "season": "monsoon", "category": "water_ingress",
          "downtime_hours": 11.5, "root_cause": "Moisture in charger cabinet"},
     ],
+    # --- Weather-driven history (items 28-29) ---
+    # The seasonal engine only speaks when the data date is inside a season
+    # window or within SEASON_LOOKAHEAD_DAYS (45) of the next one. At the
+    # 2026-11-03 data date that means POST-MONSOON (1 Oct - 30 Nov, in window
+    # now) and WINTER (opens 1 Dec, 28 days out). Monsoon is ~210 days away and
+    # would be silently dropped, so neither of these uses it - a monsoon story
+    # would simply never appear on screen.
+    #
+    # Post-monsoon pack: residual humidity after the rains gets into a pack
+    # whose seals have aged, and the resulting cell imbalance shows up as
+    # thermal events. Three of the four incidents are post-monsoon (0.75,
+    # over MIN_SEASON_SHARE) across 2024 and 2025 (over
+    # MIN_YEARS_FOR_SEASONAL), so _seasonal_pattern fires HIGH and - because
+    # the window is open right now - it does lift the composite priority.
+    #
+    # The frequent-failure RATE insight deliberately does not fire alongside
+    # it, even though four incidents clears MIN_INCIDENTS_FOR_RATE: the gaps
+    # are 20, 356 and 166 days, and _rate_pattern rejects anything with that
+    # much dispersion (MAX_GAP_VARIATION). That is the right answer - a pattern
+    # that returns with a season is not a pack failing at a steady rate, and
+    # projecting an MTBF across it would be meaningless.
+    "BAT02000": [
+        {"date": "2024-10-18", "season": "post_monsoon", "category": "water_ingress",
+         "downtime_hours": 7.5, "root_cause": "Moisture tracking at the pack connector after the rains"},
+        {"date": "2024-11-07", "season": "post_monsoon", "category": "battery_thermal",
+         "downtime_hours": 6.0, "root_cause": "Cell block running hot following connector corrosion"},
+        {"date": "2025-10-29", "season": "post_monsoon", "category": "water_ingress",
+         "downtime_hours": 9.0, "root_cause": "Damp ingress at the same connector; seal replaced"},
+        {"date": "2026-04-12", "season": "summer", "category": "battery_thermal",
+         "downtime_hours": 4.0, "root_cause": "Ambient-driven over-temperature during a heat spell"},
+    ],
+    # Winter charger: cold-start stress on the power stage. All four incidents
+    # are winter across three distinct years, so the pattern is unambiguous,
+    # but the window has not opened yet - the engine therefore reports it at
+    # MODERATE with contributes_uplift False, which is correct: a charger in
+    # good health today must not be ranked as if it were already failing.
+    "QIS001-CHG03": [
+        {"date": "2024-12-20", "season": "winter", "category": "charger_fault",
+         "downtime_hours": 8.0, "root_cause": "Power stage failed to start below 8 C"},
+        {"date": "2025-01-18", "season": "winter", "category": "water_ingress",
+         "downtime_hours": 5.5, "root_cause": "Condensation in the cabinet on a cold morning"},
+        {"date": "2025-12-22", "season": "winter", "category": "charger_fault",
+         "downtime_hours": 7.0, "root_cause": "Same cold-start fault; heater element suspected"},
+        {"date": "2026-02-03", "season": "winter", "category": "charger_fault",
+         "downtime_hours": 6.5, "root_cause": "Cold-start fault recurred before the window closed"},
+    ],
 }
 
 
@@ -398,6 +444,899 @@ CURATED_INSIGHTS: dict[str, list[dict]] = {
             ),
             "recommended_action": "Re-open and address the dominant recurring cause rather than the symptom.",
             "note": "Field ticket status cross-referenced with current telemetry.",
+        },
+    ],
+    # ---- Items 8-11: chargers. The charger side previously had a single
+    # curated scenario (QIS019-CHG06 above), which left the charger panel
+    # thin in a demo. The four below are each anchored to a signature
+    # measured off the 2026-10-13 build rather than invented, and they are
+    # spread across four different stations so no two collide.
+
+    # Item 8: site-level cluster. QIS018's chargers are not 15 independent
+    # faults - all 15 report conversion-efficiency loss and 13 of them are
+    # P1/P2, against a 12% fleet-wide P1/P2 rate. Their firmware mix is 14x
+    # 1.4.2 to 1x 1.5.0, so this is explicitly NOT the 1.5.0 regression in
+    # item 9: something the site shares is the better explanation.
+    "QIS018-CHG14": [
+        {
+            "category": "site_cluster", "label": "Site-level cluster",
+            "severity": "HIGH", "basis": "fleet_correlation", "contributes_uplift": True,
+            "headline": "All 15 chargers at this station show the same efficiency loss - treat it as a site issue",
+            "detail": (
+                "Every charger at QIS018 is reporting conversion-efficiency loss and 13 of the 15 sit at "
+                "P1/P2, against a fleet-wide P1/P2 rate of 12%. Fourteen of them run firmware 1.4.2, so "
+                "this is not the 1.5.0 regression seen elsewhere in the fleet. A shared cause at the site "
+                "- incoming AC supply quality or cabinet ventilation - fits far better than fifteen "
+                "simultaneous independent module failures."
+            ),
+            "recommended_action": "Inspect the site's incoming supply and cabinet ventilation before raising fifteen per-charger work orders.",
+            "note": "Concentration measured across the station's own 15 docks, not a single-charger deviation.",
+        },
+    ],
+    # Item 9: charger firmware correlation - the charger-side analogue of
+    # item 1. 21 of the 43 chargers on 1.5.0 are P1/P2 (49%) against 25 of
+    # 341 on 1.4.2 (7%), a ~7x lift. Attached to QIS012 deliberately: it
+    # carries no other curated scenario, so the firmware story and the
+    # QIS018 site story stay separable when both are on screen.
+    "QIS012-CHG10": [
+        {
+            "category": "firmware_correlation", "label": "Fleet / firmware correlation",
+            "severity": "HIGH", "basis": "fleet_correlation", "contributes_uplift": True,
+            "headline": "Chargers on firmware 1.5.0 fail roughly seven times as often as the rest of the fleet",
+            "detail": (
+                "49% of the chargers running 1.5.0 are at P1/P2 (21 of 43), against 7% of those on 1.4.2 "
+                "(25 of 341). This unit is on 1.5.0. The fault and connectivity signature is spread across "
+                "several stations rather than concentrated at one, which points at the build rather than "
+                "any one site."
+            ),
+            "recommended_action": "Freeze the 1.5.0 rollout and plan a staged rollback for the 43 chargers already on it.",
+            "note": "Cross-charger correlation by firmware version, not a single-charger telemetry finding.",
+        },
+    ],
+    # Item 10: ineffective repair, charger side. Thermal signature on a unit
+    # whose fan was already replaced - the charger counterpart of items 5.
+    "QIS020-CHG11": [
+        {
+            "category": "ineffective_repair", "label": "Prior repair ineffective",
+            "severity": "MODERATE", "basis": "field_report", "contributes_uplift": True,
+            "headline": "Cooling fan replaced two months ago, but the unit is overheating again",
+            "detail": (
+                "The cooling fan on this charger was replaced ~2 months ago after a thermal warning. The "
+                "same overheating signature has returned, so the fan was a symptom rather than the cause - "
+                "a blocked air path or a failing power stage dissipating more heat than it should would both "
+                "survive a fan swap."
+            ),
+            "recommended_action": "Check the air path end to end and measure the power stage under load rather than replacing the fan again.",
+            "note": "From the charger's service log, cross-referenced with current thermal telemetry.",
+        },
+    ],
+    # Item 11: field action ineffective, charger side - the charger analogue
+    # of item 6's BAT02050/QIS009 pair.
+    "QIS015-CHG09": [
+        {
+            "category": "ineffective_field_action", "label": "Field action ineffective",
+            "severity": "MODERATE", "basis": "field_report", "contributes_uplift": True,
+            "headline": "An efficiency ticket was closed three weeks ago, but efficiency is still falling",
+            "detail": (
+                "A conversion-efficiency ticket on this charger was closed ~3 weeks ago. Efficiency has "
+                "continued to decline since the closure, so whatever was done did not address the cause."
+            ),
+            "recommended_action": "Re-open the ticket and measure conversion efficiency under load before closing it again.",
+            "note": "Field ticket status cross-referenced with current telemetry.",
+        },
+    ],
+
+    # ---- Items 12-15: batteries. Same problem as the charger side - BAT02050
+    # above was the only curated pack. Items 12 and 13 are deliberately a
+    # matched pair on the SAME symptom with opposite conclusions, which is the
+    # clearest way to show the cross-asset attribution in §23 actually
+    # discriminating rather than always blaming the nearest charger.
+
+    # Item 12: cross-asset attribution, battery <- charger. BAT02090 is the
+    # fleet's highest-risk pack on "charging / current anomaly", and 12 of its
+    # 23 charger interactions in the window are at QIS018 - the station from
+    # item 8 whose entire bank is losing conversion efficiency.
+    "BAT02090": [
+        {
+            "category": "cross_asset_attribution", "label": "Cause traced to another asset",
+            "severity": "HIGH", "basis": "cross_asset_linkage", "contributes_uplift": True,
+            "headline": "This pack's charging anomaly tracks the chargers it uses, not the pack itself",
+            "detail": (
+                "12 of this pack's 23 charger interactions in the window were at QIS018, where all 15 "
+                "chargers are losing conversion efficiency (item 8). A pack repeatedly charged on "
+                "degraded units will show exactly this current/charging signature without being faulty "
+                "itself."
+            ),
+            "recommended_action": "Fix QIS018's supply before replacing this pack, then re-measure it on a healthy charger.",
+            "note": "Attribution from the swap/charge linkage, not from the pack's own telemetry alone.",
+        },
+    ],
+    # Item 13: the same question answered the other way, on purpose. BAT02916
+    # carries a near-identical anomaly (risk 81.8 against BAT02090's 81.9) but
+    # 12 of its 23 interactions are at QIS025, which has ZERO P1/P2 chargers -
+    # so there is no infrastructure cause to inherit and the fault is
+    # pack-side. Keeping the pair adjacent is the point.
+    "BAT02916": [
+        {
+            "category": "pack_side_confirmed", "label": "External cause ruled out",
+            "severity": "HIGH", "basis": "cross_asset_linkage", "contributes_uplift": True,
+            "headline": "Charger-side causes ruled out - this anomaly is in the pack",
+            "detail": (
+                "This pack shows almost the same charging anomaly as BAT02090, but 12 of its 23 charger "
+                "interactions were at QIS025, where no charger is at P1 or P2. With the infrastructure "
+                "healthy there is nothing external to inherit the signature from, so the fault sits in the "
+                "pack's own cells or BMS."
+            ),
+            "recommended_action": "Schedule pack-level diagnostics; no charger work is warranted for this one.",
+            "note": "Same linkage analysis as BAT02090, reaching the opposite conclusion.",
+        },
+    ],
+    # Item 14: recurring pattern, battery side (items 4's analogue for a pack).
+    "BAT02135": [
+        {
+            "category": "recurring_pattern", "label": "Recurring pattern",
+            "severity": "HIGH", "basis": "incident_history", "contributes_uplift": True,
+            "headline": "This pattern has been observed three times in the last three months",
+            "detail": (
+                "The same thermal signature has recurred on this pack in each of the last three monthly "
+                "cycles. A pack that keeps running hot at this cadence has a cause that has not been "
+                "cleared - cooling path, a weak cell group, or a charge profile that is too aggressive for it."
+            ),
+            "recommended_action": "Treat as one unresolved root cause, not three separate thermal events.",
+            "note": "Pattern recurrence from the pack's service log plus telemetry.",
+        },
+    ],
+    # Item 15: ineffective repair, battery side - distinct from BAT02050's
+    # ineffective FIELD ACTION (a ticket closed too early) in that work was
+    # actually carried out here and still did not hold.
+    "BAT02122": [
+        {
+            "category": "ineffective_repair", "label": "Prior repair ineffective",
+            "severity": "MODERATE", "basis": "field_report", "contributes_uplift": True,
+            "headline": "Balancing cycle performed last month, but the cells are drifting apart again",
+            "detail": (
+                "A full balancing cycle was run on this pack ~1 month ago. Cell voltage delta has widened "
+                "again since, which points at one weak cell group pulling away rather than a pack that "
+                "simply needed balancing."
+            ),
+            "recommended_action": "Identify and replace the weak cell group instead of re-balancing the pack.",
+            "note": "From the field service log, cross-referenced with current cell-voltage telemetry.",
+        },
+    ],
+    # ---- Items 16-20: page-1 coverage. The scenarios above are attached to
+    # the highest-RISK assets, but neither list is ordered by risk: /chargers
+    # is alphabetical by station (QIS001-CHG01 first) and /batteries is
+    # health_score ascending. So QIS018-CHG14 sat at list position 269 of 390
+    # and never appeared without paging. These five are attached to assets
+    # that already land on the first page of their list, so a demo that never
+    # pages still shows the full range of scenario types. Positions measured
+    # against the 2026-11-03 build.
+
+    # Item 16 (charger list position 10): the firmware story told at ONE
+    # station, which is much easier to show than the fleet-wide version in
+    # item 9. QIS001 has exactly two chargers at risk - CHG10 (P2) and CHG13
+    # (P3) - and they are the only two of its 15 running 1.5.0. The other 13
+    # are all on 1.4.2 and all report no significant risk.
+    "QIS001-CHG10": [
+        {
+            "category": "firmware_correlation", "label": "Fleet / firmware correlation",
+            "severity": "HIGH", "basis": "fleet_correlation", "contributes_uplift": True,
+            "headline": "The only two chargers at risk at this station are the only two running firmware 1.5.0",
+            "detail": (
+                "QIS001 has 15 chargers. Thirteen run 1.4.2 and every one of them reports no significant "
+                "risk. The two on 1.5.0 - this unit and CHG13 - are the station's only at-risk chargers. "
+                "Fleet-wide the same split holds: 49% of chargers on 1.5.0 are P1/P2 against 7% on 1.4.2."
+            ),
+            "recommended_action": "Roll this station's two 1.5.0 units back to 1.4.2 and freeze the wider 1.5.0 rollout.",
+            "note": "Correlation within this station's own 15 docks, and consistent with the fleet-wide rate.",
+        },
+    ],
+    # Item 17 (charger list position 13): the predictive half of item 16. Same
+    # station, same 1.5.0 build, one priority tier behind CHG10 (P3 at risk
+    # 54.4 against P2 at 71.4) - so it reads as the same failure earlier in
+    # its course rather than a separate problem.
+    "QIS001-CHG13": [
+        {
+            "category": "early_intervention", "label": "Same fault, earlier stage",
+            "severity": "MODERATE", "basis": "fleet_correlation", "contributes_uplift": True,
+            "headline": "Same firmware as this station's worst charger, one tier behind it",
+            "detail": (
+                "This unit runs the same 1.5.0 build as QIS001-CHG10 and shows the same class of "
+                "degradation, but sits at P3 (risk 54.4) against CHG10's P2 (71.4). The cheapest moment "
+                "to act on it is now, while it is still only losing efficiency rather than faulting."
+            ),
+            "recommended_action": "Include in the same rollback as CHG10 rather than waiting for it to reach P2.",
+            "note": "Staged against a same-station, same-firmware peer, not an absolute threshold.",
+        },
+    ],
+    # Item 18 (battery list position 1): the fleet's single worst health score
+    # (56.4 of 100, confirmed against all 3,124 packs) with cell imbalance.
+    # The point of this one is the DECISION, not the diagnosis - everything
+    # else curated here recommends investigation; this one says stop.
+    "BAT01945": [
+        {
+            "category": "replace_not_repair", "label": "Replace rather than repair",
+            "severity": "HIGH", "basis": "fleet_correlation", "contributes_uplift": True,
+            "headline": "Lowest health score in the fleet - replace this pack rather than service it again",
+            "detail": (
+                "At 56.4 this is the worst health score of all 3,124 packs, and the cell-voltage imbalance "
+                "behind it is a cell-group problem rather than something a balancing cycle will clear. "
+                "Further service time on this pack is not recoverable."
+            ),
+            "recommended_action": "Retire the pack and claim it under warranty if it still qualifies; do not schedule another balance.",
+            "note": "Ranked against the full battery fleet, not a per-pack threshold.",
+        },
+    ],
+    # Item 19 (battery list position 8): the battery-side mirror of item 8's
+    # charger cluster. Four of the six worst-health thermal packs - this one,
+    # BAT02076, BAT02148 and BAT02135 - have QIS018 as their most-used
+    # station, the site whose entire charger bank is losing efficiency.
+    "BAT02060": [
+        {
+            "category": "site_cluster", "label": "Site-level cluster",
+            "severity": "MODERATE", "basis": "cross_asset_linkage", "contributes_uplift": True,
+            "headline": "Four of the fleet's worst thermal packs all cycle through the same station",
+            "detail": (
+                "This pack spends 12 of its 23 charge interactions at QIS018, and three other "
+                "badly-degraded thermal packs (BAT02076, BAT02148, BAT02135) concentrate there too. "
+                "QIS018's entire 15-charger bank is losing conversion efficiency, which puts more heat "
+                "into every pack it charges - so the thermal pattern follows the site."
+            ),
+            "recommended_action": "Fix QIS018's charger bank before treating these packs individually.",
+            "note": "Cluster identified from the swap/charge linkage across packs, not from this pack alone.",
+        },
+    ],
+    # Item 20 (battery list position 14): a second cross-asset attribution
+    # alongside item 12, deliberately with a DIFFERENT symptom. BAT02090
+    # inherited a charging/current anomaly from QIS018; this pack inherits
+    # capacity degradation from the same site, which is what makes the point
+    # that one bad site shows up in several different ways.
+    "BAT02108": [
+        {
+            "category": "cross_asset_attribution", "label": "Cause traced to another asset",
+            "severity": "MODERATE", "basis": "cross_asset_linkage", "contributes_uplift": True,
+            "headline": "Capacity loss tracks the station this pack charges at, not the pack itself",
+            "detail": (
+                "10 of this pack's 20 charge interactions are at QIS018, where all 15 chargers are losing "
+                "conversion efficiency. Repeated charging on degraded units accelerates capacity fade, so "
+                "this reads as site-induced wear rather than a manufacturing defect in the pack."
+            ),
+            "recommended_action": "Re-assess capacity after QIS018 is repaired, before deciding whether this pack needs replacing.",
+            "note": "Same linkage analysis as BAT02090, on a different symptom from the same site.",
+        },
+    ],
+    # ---- Items 21-23: three more page-1 chargers. Positions 10 and 13 were
+    # the only curated chargers on page 1 and both told a firmware story, so
+    # the first screen had no variety. QIS001's remaining 13 units are all
+    # healthy (P4, 1.4.2, risk 5.7-20.4) and nothing may be invented about
+    # them - so items 22 and 23 use the warranty fields, which are real,
+    # actionable, and true of a healthy charger. Both carry
+    # contributes_uplift=False: a charger in good health must not climb the
+    # risk list because of paperwork.
+
+    # Item 21 (charger list position 22): independent replication of items
+    # 9/16. QIS002 has the same split as QIS001 - exactly two of its 15
+    # chargers run 1.5.0, and those two are its only at-risk units, while all
+    # 13 on 1.4.2 report no significant risk. Two unrelated stations landing
+    # on the identical pattern is what turns a correlation into a finding.
+    # This unit is also IN_WARRANTY until 2028-03, so acting is free.
+    "QIS002-CHG07": [
+        {
+            "category": "pattern_replication", "label": "Pattern confirmed at a second site",
+            "severity": "HIGH", "basis": "fleet_correlation", "contributes_uplift": True,
+            "headline": "A second station shows the identical firmware split - 1.5.0 is the common factor",
+            "detail": (
+                "QIS002 repeats QIS001 exactly: two of its fifteen chargers run 1.5.0 and those two are "
+                "the station's only at-risk units, while all thirteen on 1.4.2 report no significant risk. "
+                "Two unrelated sites reproducing the same split is far stronger evidence than the "
+                "fleet-wide rate alone. This unit is under warranty until February 2028, so a rollback or "
+                "a replacement claim costs nothing."
+            ),
+            "recommended_action": "Treat 1.5.0 as the confirmed root cause fleet-wide and raise the claim while this unit is still covered.",
+            "note": "Replication across two independent stations, each measured on its own 15 docks.",
+        },
+    ],
+    # Item 22 (charger list position 11): healthy, but the commercial clock is
+    # the thing to act on. Manufactured 2023-12-19 on a 36-month warranty, so
+    # cover ends 2026-12-18 - 45 days out from the 2026-11-03 data date. Only
+    # 35 of the fleet's 390 chargers are in this window at any time.
+    "QIS001-CHG11": [
+        {
+            "category": "warranty_window", "label": "Warranty closing",
+            "severity": "MODERATE", "basis": "warranty_status", "contributes_uplift": False,
+            "headline": "Healthy now, but warranty cover ends in about six weeks",
+            "detail": (
+                "Health is 87.7 and no risk is flagged, so there is nothing wrong with this unit today. "
+                "Its 36-month cover from 2023-12-19 ends on 2026-12-18, roughly 45 days out, and only 35 "
+                "of the 390 chargers in the fleet sit in that window. Anything latent found after that "
+                "date becomes chargeable."
+            ),
+            "recommended_action": "Bring forward the scheduled inspection so any claim is raised before 2026-12-18.",
+            "note": "Commercial timing, not a telemetry deviation - deliberately does not raise this charger's priority.",
+        },
+    ],
+    # Item 23 (charger list position 14): the other end of the same question.
+    # Out of cover since 2025-01-04 on the shortest 24-month tier, which 84
+    # chargers are still on, and 162 of 390 (42%) of the bank is now
+    # uncovered. Health is 94.0 - this is budget planning, not a fault.
+    "QIS001-CHG14": [
+        {
+            "category": "coverage_gap", "label": "Out of warranty",
+            "severity": "LOW", "basis": "warranty_status", "contributes_uplift": False,
+            "headline": "Out of warranty since January 2025 - any failure here is now billable",
+            "detail": (
+                "This unit came with the shortest 24-month warranty, which 84 chargers in the fleet still "
+                "carry, and cover lapsed on 2025-01-04. It is in good health at 94.0, so nothing needs "
+                "doing now; the point is that 162 of the 390 chargers (42%) are now outside cover, and a "
+                "failure in that group lands on the operating budget rather than the supplier."
+            ),
+            "recommended_action": "Fold the 24-month cohort into the replacement budget and negotiate 36 months as the floor on the next purchase.",
+            "note": "Commercial exposure across the fleet; does not raise this charger's priority.",
+        },
+    ],
+    # ---- Items 24-27: SOFTWARE cohorts. Software had no curated scenario at
+    # all, and until get_app_detail() was given an ai_insights field it had
+    # nowhere to put one. Figures below are the cohort's own, measured on the
+    # 2026-11-03 build. Note what a cohort is: app_id x platform x os_major x
+    # device_class, so "this asset" is a population of installs, not a handset.
+
+    # Item 24 (app list position 1): the degradation is NOT in the app. No app
+    # version is implicated (attributed_version is empty) and the signature is
+    # backend latency across 54,114 sessions, so shipping a client fix would
+    # be the wrong response.
+    "APP-IOS-18-MID-AP": [
+        {
+            "category": "backend_attribution", "label": "Cause is server-side",
+            "severity": "MODERATE", "basis": "release_attribution", "contributes_uplift": True,
+            "headline": "This is backend latency, not an app regression - no client release is implicated",
+            "detail": (
+                "The cohort's 54,114 sessions in the window show API degradation with no version "
+                "attribution: the failure rate does not step at any app release boundary, which is what "
+                "a client-side regression looks like. The slow path is the backend the app calls."
+            ),
+            "recommended_action": "Route to the API team; do not ship a client build for this.",
+            "note": "Release attribution found no implicated version - that absence is the finding.",
+        },
+    ],
+    # Item 25 (app list position 4): the §23 cross-asset case on the software
+    # side. BLE session failures for this cohort concentrate at QIS001, which
+    # is also the station carrying the charger firmware story in items 16/17 -
+    # so one station shows up in both the hardware and the software view.
+    "APP-IOS-17-HIGH-AP": [
+        {
+            "category": "cross_asset_attribution", "label": "Cause traced to another asset",
+            "severity": "HIGH", "basis": "cross_asset_linkage", "contributes_uplift": True,
+            "headline": "Bluetooth failures for this cohort are concentrated at one station, not spread across the fleet",
+            "detail": (
+                "Across 25,706 sessions from roughly 1,774 installs, this cohort's Bluetooth session "
+                "degradation is attributed to QIS001. A client-wide BLE regression would appear at every "
+                "station; one station means the cabinet radio there is the likelier cause. QIS001 is also "
+                "where the 1.5.0 charger firmware pattern sits, so check both together."
+            ),
+            "recommended_action": "Inspect QIS001's BLE hardware before changing anything in the app.",
+            "note": "Station attribution from swap-session linkage, not from the cohort's telemetry alone.",
+        },
+    ],
+    # Item 26 (app list position 11): the release story proper, and the only
+    # P1 cohort with one. Risk 81.3 on app version 4.12.0 across 15,317
+    # sessions, all on low-RAM Samsung devices - ANR blocking, which is a main
+    # thread held too long rather than a crash.
+    "APP-AND-14-LOWRAM-SA": [
+        {
+            "category": "release_regression", "label": "Post-release regression",
+            "severity": "HIGH", "basis": "release_attribution", "contributes_uplift": True,
+            "headline": "ANR rate steps up on app version 4.12.0 across four Android cohorts",
+            "detail": (
+                "This cohort runs 4.12.0 and shows ANR blocking at risk 81.3 over 15,317 sessions. Four "
+                "Android cohorts on this build show the same signature - this one on LOWRAM and three "
+                "on MID - while no HIGH cohort is affected at all. So it is not purely a low-memory "
+                "effect: it tracks device capability more broadly, which fits main-thread work that "
+                "4.12.0 added and that only slower hardware fails to finish in time."
+            ),
+            "recommended_action": "Roll 4.12.0 back across LOWRAM and MID Android, or gate the new main-thread work behind a device-capability check.",
+            "note": "Version attribution plus the device-class split across all four affected cohorts.",
+        },
+    ],
+    # Item 27 (app list position 69): the "how do other apps affect ours"
+    # question from the original brief. device_pressure is the APP-05 profile:
+    # the cohort's own memory use is flat, and the terminations come from the
+    # OS reclaiming memory for something else on the device.
+    "APP-AND-15-LOWRAM": [
+        {
+            "category": "cross_app_interference", "label": "Another app is the cause",
+            "severity": "MODERATE", "basis": "cross_asset_linkage", "contributes_uplift": True,
+            "headline": "Our memory use is flat - another app on the device is causing the terminations",
+            "detail": (
+                "Background terminations are elevated across 4,206 sessions while this cohort's own peak "
+                "memory is unchanged. That combination means the OS is reclaiming memory for a different "
+                "app, not that this app is leaking. Trimming our footprint would not fix it."
+            ),
+            "recommended_action": "Confirm against device-level memory telemetry before spending any effort on app-side memory work.",
+            "note": "Resource contention external to the application; our own footprint is the control.",
+        },
+    ],
+
+    # ---- Items 28-29: WEATHER. These two deliberately carry only the framing;
+    # the seasonal recurrence and the failure rate are DERIVED by
+    # ai/engines/recurrence_risk.py from the ASSET_INCIDENTS entries above, so
+    # the dates, the season window and the severity are computed rather than
+    # written down here and left to go stale.
+
+    # Item 28 (battery list position 4): post-monsoon, window open now.
+    "BAT02000": [
+        {
+            "category": "seasonal_moisture", "label": "Post-monsoon moisture pattern",
+            "severity": "HIGH", "basis": "incident_history", "contributes_uplift": True,
+            "headline": "This pack has failed after the rains in two previous years - and that window is open now",
+            "detail": (
+                "Three of this pack's four recorded incidents fall in the post-monsoon window, in 2024 and "
+                "again in 2025, and both were traced to moisture at the same pack connector. The thermal "
+                "signature it is showing today is what that corrosion produced the last two times."
+            ),
+            "recommended_action": "Inspect and reseal the pack connector now, while the window is still open.",
+            "note": "Seasonal timing and severity are computed from the incident log - see the accompanying seasonal insight.",
+        },
+    ],
+    # Item 29 (charger list position 3): winter, 28 days out. Healthy today
+    # (P4, health 87.3), which is exactly why this is worth saying early.
+    "QIS001-CHG03": [
+        {
+            "category": "seasonal_cold", "label": "Winter cold-start pattern",
+            "severity": "MODERATE", "basis": "incident_history", "contributes_uplift": False,
+            "headline": "Healthy now, but this charger has failed every winter for three years running",
+            "detail": (
+                "All four recorded incidents are winter cold-start faults - 2024, 2025 and 2026 - and the "
+                "winter window opens in under a month. Health is 87.3 and nothing is wrong today, so this "
+                "is a scheduling decision rather than a repair: the heater element was already suspected "
+                "at the last occurrence and never replaced."
+            ),
+            "recommended_action": "Replace the suspected heater element before 1 December rather than responding to the next failure.",
+            "note": "Does not raise this charger's priority - the pattern is a forecast, not a current deviation.",
+        },
+    ],
+
+    # ---- Items 30-31: software release and release COVERAGE on the hardware.
+
+    # Item 30 (battery list position 2): the BMS-firmware analogue of the
+    # charger 1.5.0 story. Backed by BATTERY_FIRMWARE_OVERRIDE in
+    # backend/repository.py, which puts four already-degraded packs on BMS
+    # 2.2.1 - exactly the mechanism VEHICLE_FIRMWARE_OVERRIDE uses for the
+    # 2.2.3 vehicle cohort. The claim below is therefore true by construction
+    # AND checkable in the API: no pack on 2.2.1 is healthy.
+    "BAT02049": [
+        {
+            "category": "release_regression", "label": "Post-release regression",
+            "severity": "HIGH", "basis": "firmware_correlation", "contributes_uplift": True,
+            "headline": "Every pack on BMS build 2.2.1 is degraded - none is healthy",
+            "detail": (
+                "Four packs in the fleet carry BMS 2.2.1 and all four are out of HEALTHY, this one at "
+                "health 57.1 with cell-voltage imbalance. A build with no healthy installs at all is a "
+                "release problem rather than four coincident hardware faults, and the balancing "
+                "behaviour 2.2.1 changed is the obvious place to look."
+            ),
+            "recommended_action": "Stop the 2.2.1 rollout and revert these four packs to 2.1.4 before replacing any hardware.",
+            "note": "Correlation across the whole 2.2.1 population, which is small - four packs - so treat it as a strong lead, not proof.",
+        },
+    ],
+    # Item 31 (charger list position 301): the gap in the firmware story. Six
+    # of the 390 chargers report no firmware version at all and are unscored,
+    # so the 1.5.0 question simply cannot be asked of them. Worth one scenario
+    # because an unknown is not the same as a pass.
+    "QIS021-CHG01": [
+        {
+            "category": "firmware_unknown", "label": "Cannot be assessed",
+            "severity": "MODERATE", "basis": "data_coverage", "contributes_uplift": False,
+            "headline": "No firmware version reported - this charger cannot be checked against the 1.5.0 risk",
+            "detail": (
+                "Six of the fleet's 390 chargers report no firmware version and carry no health score. "
+                "With 49% of known 1.5.0 units sitting at P1/P2, these six are the only part of the bank "
+                "whose exposure is unknown rather than measured. They are not evidence of good health."
+            ),
+            "recommended_action": "Get these six reporting firmware and health before drawing conclusions about fleet-wide 1.5.0 exposure.",
+            "note": "A data-coverage gap, not a fault; deliberately does not affect priority.",
+        },
+    ],
+    # ---- Items 32-36: more software. Items 24-27 covered one scenario per
+    # mechanism; these add the cohort-comparison cases, which is where the
+    # cohort model earns its keep - every claim below is a statement about a
+    # POPULATION of cohorts, checkable from /apps, not a story about one.
+    #
+    # One claim was tested and deliberately NOT written: manufacturer. The
+    # at-risk rate by manufacturer runs Samsung 25%, OTHER 27%, Motorola 20%,
+    # vivo 12%, Xiaomi 6%, OPPO 0%, realme 0% - a spread with no signal in it
+    # at 15-17 cohorts each. Three of the four ANR cohorts being Samsung is a
+    # coincidence of this dataset, not a finding.
+
+    # Item 32: the control for item 26 - a LOWRAM iOS cohort on the same
+    # 4.12.0 build, at P4 / risk 4.5, with nothing wrong.
+    #
+    # Originally attached to APP-IOS-18-LOWRAM-AP, which was WRONG and is worth
+    # recording. That cohort looks clean in the API (P4, risk 24.6) but
+    # app_profiles_truth.csv shows a memory_oom fault WAS planted in it at
+    # severity 0.6 and the pipeline did not detect it - it is the single miss
+    # in the 16/17 attribution score. Building a "no regression here" claim on
+    # the one cohort the platform failed to score would have meant presenting a
+    # false negative as evidence. This cohort is planted=normal, so its
+    # cleanliness is real. scripts/verify_app_scenarios.py now asserts that the
+    # anchor is an untouched cohort so this cannot quietly come back.
+    #
+    # The claim is also narrower than it first was: it says the shared release
+    # code is exonerated on THIS cohort, not that iOS as a platform is cleared.
+    "APP-IOS-17-LOWRAM-AP": [
+        {
+            "category": "release_not_implicated", "label": "Release not implicated here",
+            "severity": "LOW", "basis": "release_attribution", "contributes_uplift": False,
+            "headline": "Same 4.12.0 build on low-RAM iOS - and this cohort is clean",
+            "detail": (
+                "This cohort runs the build behind the Android ANR and OOM regressions, on the same "
+                "LOWRAM device class, and sits at P4 with risk 4.5. The device class is therefore not "
+                "sufficient on its own to trigger the fault: the regression needs the Android build as "
+                "well, which is what makes it worth fixing in the Android code rather than in the "
+                "release's shared layer."
+            ),
+            "recommended_action": "Scope the 4.12.0 investigation to the Android build; nothing here points at the shared release code.",
+            "note": "A negative control. Ruling a combination out narrows the search, so it is reported rather than hidden.",
+        },
+    ],
+    # Item 33 (app list position 36): the OS-version gradient. Android 11-12
+    # run at 24% at-risk (10 of 42 cohorts) against 6% for 13-15 (4 of 63) -
+    # a four-fold difference. This cohort is MID on OS 12 at P1.
+    "APP-AND-12-MID-SA": [
+        {
+            "category": "os_version_correlation", "label": "Older OS majors carry the risk",
+            "severity": "HIGH", "basis": "fleet_correlation", "contributes_uplift": True,
+            "headline": "Android 11 and 12 fail four times as often as 13 through 15",
+            "detail": (
+                "24% of cohorts on Android 11-12 are at risk (10 of 42) against 6% on 13-15 (4 of 63). "
+                "This cohort is on 12 and sits at P1 with ANR blocking. The old-OS population is where "
+                "the 4.12.0 regression concentrates, so a rollback aimed at those majors covers most of "
+                "the exposure for a fraction of the fleet."
+            ),
+            "recommended_action": "Target the 4.12.0 rollback at Android 11-12 first rather than rolling back everywhere.",
+            "note": "Rates computed across all 105 Android cohorts; OS 16+ is excluded as too few cohorts to rate.",
+        },
+    ],
+    # Item 34 (app list position 95): device class, and the sharpest version of
+    # it - every OOM cohort in the fleet is LOWRAM Android, 3 of 3, and this
+    # one is the worst at P1 / risk 82.2.
+    "APP-AND-11-LOWRAM-VI": [
+        {
+            "category": "device_class_correlation", "label": "Confined to low-RAM devices",
+            "severity": "HIGH", "basis": "fleet_correlation", "contributes_uplift": True,
+            "headline": "Every out-of-memory cohort in the fleet is a low-RAM Android cohort",
+            "detail": (
+                "All three cohorts showing out-of-memory kills are LOWRAM Android; none is MID, HIGH or "
+                "iOS. More broadly LOWRAM runs 23% at-risk against 5% for HIGH. This cohort is the worst "
+                "of them at risk 82.2. A memory ceiling the app crosses only on constrained devices is "
+                "the straightforward reading."
+            ),
+            "recommended_action": "Set an explicit memory budget for LOWRAM and fail the build that exceeds it, rather than tuning per release.",
+            "note": "Measured across all 120 cohorts by device class.",
+        },
+    ],
+    # Item 35 (app list position 82): BLE replication, the software mirror of
+    # item 21. Three cohorts show Bluetooth degradation and each one is
+    # attributed to a DIFFERENT station - QIS001, QIS008 and QIS015, one
+    # apiece. A client-side BLE bug would hit all stations at once; three
+    # separate single-station attributions is the opposite shape. QIS015 also
+    # carries a curated charger scenario (item 11), so the two views meet.
+    "APP-AND-12-MID-MO": [
+        {
+            "category": "pattern_replication", "label": "Station-specific, confirmed three times",
+            "severity": "HIGH", "basis": "cross_asset_linkage", "contributes_uplift": True,
+            "headline": "Three Bluetooth cohorts, three different stations - the cabinets are the variable, not the app",
+            "detail": (
+                "Bluetooth degradation appears in exactly three cohorts and each is attributed to a single, "
+                "different station: QIS001, QIS008 and this one's QIS015. A regression in the app's BLE "
+                "stack would degrade every station at once. Three independent single-station attributions "
+                "say the radio hardware at those three sites is the variable."
+            ),
+            "recommended_action": "Audit the BLE modules at QIS001, QIS008 and QIS015 as one job; leave the app's BLE stack alone.",
+            "note": "Each attribution is computed per cohort from swap-session linkage; the pattern is in the set of three.",
+        },
+    ],
+    # Item 36 (app list position 114): the exposure floor from the spec's
+    # SS19.3, which is the least obvious and most defensible thing the software
+    # pipeline does. 698 sessions from about 45 installs over the window gives
+    # exposure_confidence 0.0, so the cohort is NOT_SCORED - no health score,
+    # no priority, no risk. Five cohorts are in this state.
+    "APP-AND-11-HIGH-MO": [
+        {
+            "category": "below_exposure_floor", "label": "Not enough traffic to score",
+            "severity": "LOW", "basis": "exposure_floor", "contributes_uplift": False,
+            "headline": "Deliberately not scored - 698 sessions is too little to tell signal from noise",
+            "detail": (
+                "This cohort produced roughly 698 sessions from about 45 installs across the 91-day "
+                "window. At that volume a single bad day moves a crash rate by more than a real "
+                "regression would, so the pipeline returns NOT_SCORED rather than a number it cannot "
+                "stand behind. Five of the 120 cohorts are in this state."
+            ),
+            "recommended_action": "Treat as no information, not as healthy. Merge it into a broader cohort if it needs watching.",
+            "note": "An explicit refusal to score, not a missing value - see the exposure floor in the software spec.",
+        },
+    ],
+
+    # =======================================================================
+    # Page-1 scenarios (added 2026-11-05)
+    #
+    # Every asset below already sits inside the first 25 rows of its own list
+    # in the DEFAULT order, so these scenarios are visible without paging and
+    # without reordering anything. That was the explicit constraint: the lists
+    # are left exactly as they were, and no priority moves - `contributes_uplift`
+    # is consumed only by ai/engines/station_insights.py for the station
+    # composite, so a curated insight on a battery, charger, vehicle or cohort
+    # cannot change its priority. None of these is a station.
+    #
+    # Each claim was re-derived from the served data before it was written; the
+    # denominators are in the text so a reader can check them. Two deliberate
+    # refusals are recorded as findings in their own right: EV-2W-1016 is NOT
+    # part of the firmware cohort (it is in the 2.1.0 minority) and
+    # APP-AND-13-MID-SA documents why the brand split is not a brand signal.
+    # =======================================================================
+
+    # --- batteries: completes the BMS 2.2.1 cohort (BAT02049 carries the
+    # headline finding; these are the other three packs, all on page 1) ---
+    "BAT01972": [
+        {
+            "category": "release_regression", "label": "Post-release regression",
+            "severity": "HIGH", "basis": "firmware_correlation", "contributes_uplift": True,
+            "headline": "On BMS 2.2.1 with charging control at the floor - and perfectly balanced cells",
+            "detail": (
+                "Four packs in the fleet run BMS 2.2.1 and all four are out of HEALTHY. This one "
+                "scores 10.0 on charging/electrical - the floor - while its cell-balance dimension "
+                "is a clean 100.0, so whatever 2.2.1 changed is not only a balancing problem. "
+                "Charging efficiency fell from 95.3% to 70.0% and state of health from 95.0% to "
+                "85.5% across the window. Only 15 of the 3,124 packs in the fleet sit at the "
+                "charging floor, and three of those 15 are 2.2.1 packs."
+            ),
+            "recommended_action": "Revert this pack to 2.1.4 and re-measure charging efficiency before ordering a replacement.",
+            "note": "This pack is out of warranty, so if 2.2.1 caused the fault the repair cost sits with the operator.",
+        },
+    ],
+    "BAT02016": [
+        {
+            "category": "release_regression", "label": "Post-release regression",
+            "severity": "HIGH", "basis": "firmware_correlation", "contributes_uplift": True,
+            "headline": "Second 2.2.1 pack at the charging floor, this one with cells drifting too",
+            "detail": (
+                "Cell voltage imbalance widened from 0.054V to 0.182V and charging efficiency fell "
+                "from 96.2% to 69.7%, leaving charging/electrical at the 10.0 floor and cell balance "
+                "at 13.6. Capacity (93.2) and thermal (90.3) are both healthy, so this is neither an "
+                "aged nor an overheating pack. Three of the four packs on BMS 2.2.1 now sit at the "
+                "charging floor, against 15 of 3,124 across the whole fleet."
+            ),
+            "recommended_action": "Revert to 2.1.4 and recheck imbalance after one full charge cycle.",
+            "note": "Out of warranty. Same build as BAT02049, BAT01972 and BAT02153 - treat the four as one cohort.",
+        },
+    ],
+    "BAT02153": [
+        {
+            "category": "release_regression", "label": "Post-release regression",
+            "severity": "HIGH", "basis": "firmware_correlation", "contributes_uplift": True,
+            "headline": "Perfect capacity score, charging control at the floor - age is not the explanation",
+            "detail": (
+                "The capacity dimension is a full 100.0 on this pack, yet charging/electrical is at "
+                "the 10.0 floor and cell balance at 10.3. Imbalance went from 0.049V to 0.165V and "
+                "charging efficiency from 95.8% to 66.4% - the steepest fall of the four BMS 2.2.1 "
+                "packs. A pack with no measurable capacity loss but collapsed charging behaviour "
+                "points at control firmware rather than cell wear."
+            ),
+            "recommended_action": "Revert to 2.1.4. With capacity untouched this is the cleanest of the four for a before/after comparison.",
+            "note": "Out of warranty. Capacity at 100.0 is what rules out the ageing explanation here.",
+        },
+    ],
+
+    # --- chargers: QIS018 site cluster members + a second site showing it ---
+    "QIS018-CHG05": [
+        {
+            "category": "site_cluster", "label": "Site-level cluster",
+            "severity": "MODERATE", "basis": "fleet_correlation", "contributes_uplift": False,
+            "headline": "One of 15 chargers at QIS018 with the same fault - not a unit-level repair",
+            "detail": (
+                "All 15 chargers at QIS018 report conversion-efficiency loss, against a fleet rate "
+                "of 30% for CRITICAL/AT_RISK chargers (114 of 384 scored units). This unit's "
+                "efficiency dimension is at the 10.0 floor and power delivery is down to 44.9, but "
+                "its supply score is 90.5 and it runs 1.4.2 like 13 of its neighbours. Fifteen "
+                "simultaneous independent module failures is not a plausible reading of that."
+            ),
+            "recommended_action": "Fold this unit into the single QIS018 site investigation instead of raising a per-unit work order.",
+            "note": "Context only - the escalating finding for this site is on QIS018-CHG14.",
+        },
+    ],
+    "QIS018-CHG10": [
+        {
+            "category": "firmware_unknown", "label": "Firmware not implicated",
+            "severity": "MODERATE", "basis": "firmware_correlation", "contributes_uplift": False,
+            "headline": "The only charger at QIS018 on firmware 1.5.0 - and the site fault still applies to it",
+            "detail": (
+                "Fourteen of the 15 chargers at QIS018 run 1.4.2; this is the single 1.5.0 unit, and "
+                "it shows the same conversion-efficiency loss as the other 14, with its efficiency "
+                "dimension at the 10.0 floor. That separates the QIS018 site problem from the 1.5.0 "
+                "regression seen elsewhere in the fleet: the fault does not need 1.5.0 to appear. "
+                "Its thermal score of 17.6 is the worst at the station, while power delivery (97.9) "
+                "and supply (99.4) are near perfect."
+            ),
+            "recommended_action": "Check this cabinet's ventilation specifically - its thermal score is the site's worst by a wide margin - but do not attribute the efficiency loss to 1.5.0.",
+            "note": "One unit against fourteen is a useful contrast, not a controlled firmware test.",
+        },
+    ],
+    "QIS018-CHG02": [
+        {
+            "category": "early_intervention", "label": "Catch it early",
+            "severity": "LOW", "basis": "fleet_correlation", "contributes_uplift": False,
+            "headline": "One of only four chargers at QIS018 still above the efficiency floor",
+            "detail": (
+                "Eleven of the 15 chargers at this station have bottomed out at the 10.0 efficiency "
+                "floor. Four are still above it - CHG04 at 23.6, this unit at 21.5, CHG15 at 20.4 "
+                "and CHG13 at 11.5 - and all 15 carry the same conversion-efficiency loss, so this "
+                "unit is on the same trajectory and simply earlier along it. Supply is 99.0 and "
+                "power delivery 79.1, both still healthy."
+            ),
+            "recommended_action": "Use the four units still above the floor as the before/after measurement when the site fix lands - they have the most headroom left to protect.",
+            "note": "\"Still above the floor\" is relative to a station where all 15 units are already AT_RISK or worse.",
+        },
+    ],
+    "QIS017-CHG13": [
+        {
+            "category": "pattern_replication", "label": "Pattern repeats at another site",
+            "severity": "MODERATE", "basis": "fleet_correlation", "contributes_uplift": False,
+            "headline": "A second station showing the QIS018 pattern - 14 of 15 units, same failure mode",
+            "detail": (
+                "QIS017 has 14 of its 15 chargers on conversion-efficiency loss (the fifteenth is a "
+                "connectivity fault), the same near-uniform signature as QIS018. On this unit the "
+                "efficiency dimension is at the 10.0 floor, charging efficiency fell from 95.8% to "
+                "76.7%, output-current variability rose from 4.8A to 13.9A and fault events from 0 "
+                "to 3. Two independent sites with the same dominant mode raises a shared vendor "
+                "batch or regional supply condition rather than two local faults."
+            ),
+            "recommended_action": "Compare the QIS017 and QIS018 cabinet batches and incoming supply before treating them as separate investigations.",
+            "note": "Two sites is a pattern worth testing, not evidence of a common cause.",
+        },
+    ],
+
+    # --- vehicles: the 2.2.0 battery-thermal cohort across three cities,
+    # plus two deliberate counter-examples ---
+    "EV-2W-1000": [
+        {
+            "category": "release_regression", "label": "Post-release regression",
+            "severity": "HIGH", "basis": "firmware_correlation", "contributes_uplift": True,
+            "headline": "Battery-thermal flags cluster on firmware 2.2.0 - 55% of that build against 2% of 2.1.0",
+            "detail": (
+                "Twenty-two of the 40 vehicles on firmware 2.2.0 carry a battery-thermal finding "
+                "(55%), against 3 of the 155 on 2.1.0 (2%). This vehicle is on 2.2.0: battery "
+                "dimension 35.0, pack temperature up from 33.9C to 37.9C and energy consumption up "
+                "from 34.4 to 44.3 Wh/km across the window."
+            ),
+            "recommended_action": "Treat 2.2.0 as the first hypothesis and compare its thermal-management calibration against 2.1.0 before scheduling 22 separate inspections.",
+            "note": "The platform's own confidence on this vehicle is 0.37 (LOW band) - the cohort signal is stronger here than the per-vehicle one.",
+        },
+    ],
+    "EV-2W-1010": [
+        {
+            "category": "pattern_replication", "label": "Pattern repeats elsewhere",
+            "severity": "MODERATE", "basis": "firmware_correlation", "contributes_uplift": False,
+            "headline": "Same 2.2.0 thermal signature, 2,000 km away in Chandigarh",
+            "detail": (
+                "Battery dimension 37.0, pack temperature from 33.3C to 37.3C, energy consumption "
+                "from 36.1 to 45.7 Wh/km - within a point or two of EV-2W-1000 in Bengaluru, on the "
+                "same 2.2.0 build. Two vehicles in different climate zones drifting by the same "
+                "magnitude argues against ambient temperature and for the firmware they share."
+            ),
+            "recommended_action": "Include both in the same 2.2.0 calibration review; do not write this up as a local climate case.",
+            "note": "One of the 22 affected 2.2.0 vehicles - see EV-2W-1000 for the cohort rate.",
+        },
+    ],
+    "EV-2W-1020": [
+        {
+            "category": "pattern_replication", "label": "Pattern repeats elsewhere",
+            "severity": "MODERATE", "basis": "firmware_correlation", "contributes_uplift": False,
+            "headline": "Third city, third 2.2.0 vehicle, same drift - the build is the common factor",
+            "detail": (
+                "In Nashik: battery dimension 38.3, pack temperature from 36.3C to 40.0C, energy "
+                "consumption from 33.8 to 41.2 Wh/km. With Bengaluru (EV-2W-1000) and Chandigarh "
+                "(EV-2W-1010), three of the 22 affected 2.2.0 vehicles sit in three different "
+                "climate zones with the same signature."
+            ),
+            "recommended_action": "Stop treating these as regional and review the 2.2.0 thermal calibration once for all 22.",
+            "note": "Three cities is enough to drop the climate explanation, not enough to confirm the mechanism.",
+        },
+    ],
+    "EV-2W-1016": [
+        {
+            "category": "release_not_implicated", "label": "Firmware not implicated",
+            "severity": "HIGH", "basis": "firmware_correlation", "contributes_uplift": False,
+            "headline": "Motor running 29C hotter - and firmware is not the explanation here",
+            "detail": (
+                "The motor dimension is at the 10.0 floor: motor temperature rose from 65.1C to "
+                "94.2C, motor current from 18.4A to 29.8A, error events from 0 to 3, and measured "
+                "performance fell from 31.4 to 19.2 km/h. It would be tempting to attach this to "
+                "the 2.2.0 story, but this vehicle runs 2.1.0, where only 3 of 155 vehicles show a "
+                "motor-thermal finding (2%) against 13 of 40 on 2.2.0 (32%). It sits in the 2.1.0 "
+                "minority, which reads as a genuine unit-level mechanical fault."
+            ),
+            "recommended_action": "Inspect this motor and its cooling path directly - do not fold it into the firmware cohort.",
+            "note": "Deliberately a counter-example: the same symptom class can be a fleet pattern on one build and an individual fault on another.",
+        },
+    ],
+    "EV-2W-1011": [
+        {
+            "category": "early_intervention", "label": "Look past the obvious part",
+            "severity": "LOW", "basis": "dimension_isolation", "contributes_uplift": False,
+            "headline": "Range down 20% while the pack itself scores healthy - look past the battery",
+            "detail": (
+                "Range estimate fell from 97.4 km to 77.6 km and consumption rose from 34.0 to 44.3 "
+                "Wh/km, but the battery dimension is 85.8 and the motor 93.2 - both healthy. The "
+                "energy-efficiency dimension carries the entire loss at 26.7. A range complaint on "
+                "this vehicle will be reported as a battery problem and is not one."
+            ),
+            "recommended_action": "Check tyre pressure, brake drag and load before any pack diagnostic.",
+            "note": "Classified WATCH rather than AT_RISK - this is an efficiency trend, not a predicted failure.",
+        },
+    ],
+
+    # --- software cohorts: the 4.11.0 baseline and three negative controls
+    # that bound what 4.12.0 actually explains ---
+    "APP-IOS-18-HIGH-AP": [
+        {
+            "category": "release_not_implicated", "label": "Clean baseline",
+            "severity": "LOW", "basis": "release_comparison", "contributes_uplift": False,
+            "headline": "The pre-4.12.0 baseline: 54 cohorts on 4.11.0, not one with ANR or OOM",
+            "detail": (
+                "This cohort runs 4.11.0 at health 98.5 across 46,766 sessions from 3,049 installs, "
+                "at full exposure confidence. Fleet-wide, all 54 cohorts still on 4.11.0 are free of "
+                "ANR and OOM findings, while 4.12.0 carries all seven of them. That contrast is what "
+                "makes the release the suspect rather than a general drift in the device population."
+            ),
+            "recommended_action": "Keep this cohort as the comparison baseline for any 4.12.0 rollback decision.",
+            "note": "A measured control, not a dormant problem - exposure confidence is 1.0, so the absence of findings means something.",
+        },
+    ],
+    "APP-AND-14-MID-XI": [
+        {
+            "category": "release_not_implicated", "label": "On the release, unaffected",
+            "severity": "LOW", "basis": "release_comparison", "contributes_uplift": False,
+            "headline": "On the suspect 4.12.0 release and healthy - the release alone is not the trigger",
+            "detail": (
+                "4.12.0 carries all seven ANR/OOM cohorts in the fleet, but it has 66 cohorts in "
+                "total, and this is one of the 59 with no finding at all - health 96.7 over 23,927 "
+                "sessions. Among MID device classes on 4.12.0, 3 of 30 are affected. So in this "
+                "dataset 4.12.0 is necessary for the regression but not sufficient: something about "
+                "the specific cohort has to combine with it."
+            ),
+            "recommended_action": "Use this cohort to bound the blast radius before committing to a full rollback - most of 4.12.0 is unaffected.",
+            "note": "Necessary-but-not-sufficient is the claim; naming the missing factor would need a controlled comparison this data cannot give.",
+        },
+    ],
+    "APP-AND-14-LOWRAM-XI": [
+        {
+            "category": "device_class_correlation", "label": "Low RAM is not deterministic",
+            "severity": "LOW", "basis": "device_class_comparison", "contributes_uplift": False,
+            "headline": "Low-RAM and on 4.12.0, yet untouched - the pairing is not deterministic",
+            "detail": (
+                "Low-RAM cohorts carry every OOM finding in the fleet (3 of 3) and 4 of the 19 "
+                "LOWRAM cohorts on 4.12.0 are affected. This cohort is both LOWRAM and on 4.12.0, "
+                "and is healthy at 95.5 across 16,731 sessions - as is the other Xiaomi LOWRAM "
+                "cohort on that release. Low RAM raises the odds; it does not decide the outcome."
+            ),
+            "recommended_action": "Treat low RAM as a risk multiplier rather than a predictor - 15 of the 19 low-RAM cohorts on this release are fine.",
+            "note": "Nineteen cohorts is a small base; the split is suggestive, not conclusive.",
+        },
+    ],
+    "APP-AND-13-MID-SA": [
+        {
+            "category": "manufacturer_not_implicated", "label": "Brand is not the signal",
+            "severity": "LOW", "basis": "manufacturer_comparison", "contributes_uplift": False,
+            "headline": "Samsung carries 4 of the 7 affected cohorts - and this Samsung cohort is healthy",
+            "detail": (
+                "By brand, ANR/OOM findings land 4 of 16 on Samsung, 2 of 15 on Motorola, 1 of 16 on "
+                "vivo, and zero across Xiaomi, OPPO, realme, Apple and the OTHER bucket. That looks "
+                "like a brand signal until the release is held constant: every affected cohort in "
+                "the fleet is on 4.12.0, and none of the 54 cohorts on 4.11.0 is affected - "
+                "including this Samsung MID cohort at health 97.6 over 14,172 sessions. Brand does "
+                "not separate the affected from the unaffected. The release does."
+            ),
+            "recommended_action": "Do not route this as a Samsung-specific defect - segment by release first.",
+            "note": "Brand bases are 11-17 cohorts each, far too small to read a 4-versus-0 split as a device-maker effect on its own.",
         },
     ],
 }

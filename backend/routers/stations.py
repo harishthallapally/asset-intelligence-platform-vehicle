@@ -30,12 +30,14 @@ def stations_summary():
 
 
 @router.get("/scores", response_model=list[StationScoreSummary])
-def list_station_scores():
+def list_station_scores(
+    insights_only: bool = Query(False, description="Return only assets carrying a curated scenario or incident-derived pattern"),
+):
     """The station's own predictive score (health/anomaly/risk), not the
     physical dock/charger rollup GET /stations returns. NOTE: declared
     before /{station_id} below - route order matters here, or "scores"
     would be parsed as a station_id."""
-    return repository.list_station_scores()
+    return repository.list_station_scores(insights_only=insights_only)
 
 
 @router.get("/risk/top", response_model=list[StationScoreSummary])
