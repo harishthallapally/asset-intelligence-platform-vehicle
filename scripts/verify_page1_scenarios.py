@@ -239,6 +239,35 @@ def main() -> int:
           not nocard, f"{len(b) - len(nocard)}/{len(b)} with insight_count >= 1"
           + (f" | zero: {nocard}" if nocard else ""))
 
+    # ---------- 6c. the card must not be a restatement of the row ----------
+    # A telemetry_risk headline is Risk + Priority + Likely Issue in a sentence,
+    # all three already columns on the row, so the UI suppresses it and the
+    # Asset Background cell renders empty. select_primary_insight() used to
+    # return it anyway whenever its severity beat the contextual cards', which
+    # blanked QIS016 and QIS017 while each HAD a usable finding. Assert the
+    # rule directly: lead with telemetry only when nothing else exists.
+    wasted = []
+    for sid in [str(r["station_id"]) for r in R.get_station_risk_list()][:PAGE]:
+        lead = (R.get_station_detail(sid).get("ai_insights") or [])
+        if not lead or lead[0]["category"] != "telemetry_risk":
+            continue
+        others = [i for i in (R.get_station_detail(sid, include_context=True).get("ai_insights") or [])
+                  if i["category"] != "telemetry_risk"]
+        if others:
+            wasted.append(f"{sid} hides {others[0]['category']}")
+    check("station: page 1 never leads with telemetry when a contextual card exists",
+          not wasted, f"{PAGE - len(wasted)}/{PAGE} clean"
+          + (f" | wasting: {wasted}" if wasted else ""))
+
+    # The remaining blanks are stations with genuinely nothing else to say.
+    # Recorded as a number so it cannot silently grow: it goes DOWN when
+    # curated station cards are written, never up.
+    telem_only = [sid for sid in [str(r["station_id"]) for r in R.get_station_risk_list()][:PAGE]
+                  if ((R.get_station_detail(sid).get("ai_insights") or [{}])[0].get("category")
+                      == "telemetry_risk")]
+    check("station: no more than 6 page-1 rows have only a telemetry card",
+          len(telem_only) <= 6, f"{len(telem_only)}/{PAGE} telemetry-only: {telem_only}")
+
     # ---------- 7. claims added with the page-1 cards (2026-11-05) ----------
     v223 = [a for a, d in det.items() if d.get("firmware_version") == "2.2.3"]
     check("vehicle: the 2.2.3 cohort is 5 vehicles and all 5 are P1",

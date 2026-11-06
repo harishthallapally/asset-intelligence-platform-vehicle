@@ -365,20 +365,36 @@ def select_primary_insight(insights: list[dict]) -> list[dict]:
     has to branch on presence - callers that want the rest use
     ?include_context=true.
 
-    Ranking is severity first, with a bump for insights that actually moved the
-    composite priority:
+    A NON-telemetry insight always wins, whatever the severities:
 
-        score = severity_rank * 2 + (1 if it escalated else 0)
+        score = (is_not_telemetry, severity_rank * 2 + (1 if it escalated else 0))
 
-    Severity has to dominate, or QIS020 leads with "service overdue by 14 days"
-    (LOW, but escalating) instead of its live charging degradation (MODERATE) -
-    the smaller, more actionable item drowning out the bigger one. The uplift
-    bump then breaks ties within a band toward the finding that changed the
-    dispatch decision, which is what a reader most needs to see.
+    This used to be the other way round - severity first, non-telemetry only as
+    a final tie-break - on the reasoning that the biggest finding should lead.
+    That reasoning does not survive contact with the list view. The telemetry
+    finding is ALREADY on every row three times over, as Risk, Priority and
+    Likely Issue; its headline is those same three fields in a sentence
+    ("Station throughput / swap performance degradation - risk 85.6 (CRITICAL),
+    48 hours"). Returning it means the UI either prints a fourth copy or, as it
+    does, suppresses the card and leaves the Asset Background cell empty. So a
+    HIGH telemetry card carried no information and still beat a MODERATE
+    contextual one that did: QIS016 hid "Gujarat: 1 of 3 stations offline" and
+    QIS017 hid its pre-winter climate projection, both showing a blank cell.
 
-    Final tie-break prefers a NON-telemetry insight: the telemetry finding is
-    already on the page as risk_score / likely_issue / detected_signals, so a
-    distinct source earns the card by adding something those fields cannot.
+    A LOW contextual card therefore outranks a HIGH telemetry one here. That is
+    the intended trade: severity is not what this field is for. The reader has
+    the severity already - what the card owes them is something the other
+    columns cannot say. Telemetry is still returned when a station has nothing
+    else, so the field is never empty.
+
+    Severity still decides AMONG the contextual cards, with the uplift bump
+    breaking ties toward the finding that changed the dispatch decision. That
+    keeps QIS020 on "service overdue by 68 days" (HIGH, escalating) rather than
+    its LOW regional-connectivity note.
+
+    Display only: this picks which card to show. It does not feed
+    apply_insight_overlay(), so risk, composite priority and the risk-sorted
+    page-1 membership are untouched by it.
     """
     if not insights:
         return []
@@ -386,8 +402,8 @@ def select_primary_insight(insights: list[dict]) -> list[dict]:
 
     def score(i: dict) -> tuple:
         return (
-            rank.get(i["severity"], 0) * 2 + (1 if i.get("contributes_uplift", True) else 0),
             i["category"] != "telemetry_risk",
+            rank.get(i["severity"], 0) * 2 + (1 if i.get("contributes_uplift", True) else 0),
         )
 
     return [max(insights, key=score)]
