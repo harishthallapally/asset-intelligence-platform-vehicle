@@ -28,13 +28,14 @@ aggregate. The HTTP surface is covered by scripts/verify_app_scenarios.py.
 """
 from __future__ import annotations
 
+import collections
 import sys
 from collections import Counter
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from ai.reference_maintenance import CURATED_INSIGHTS  # noqa: E402
+from ai.reference_maintenance import CURATED_INSIGHTS, curated_insights_for  # noqa: E402
 from backend import repository as R  # noqa: E402
 
 # The UI pages the RISK-SORTED list 15 rows at a time. An earlier version of
@@ -82,17 +83,14 @@ def main() -> int:
               f"{len(set(heads.values()))}/{len(heads)} distinct"
               + (f" | repeated: {dupes}" if dupes else ""))
         cats = [(detailfn(a) or {}).get("ai_insights", [{}])[0].get("category") for a in heads]
-        # Stations are held to 5, not to the general bar: their cards come from
-        # the engine's templated overlay rather than hand-authored scenarios,
-        # and de-templating it was considered and explicitly declined on
-        # 2026-11-05 (it is shared logic across all 26 stations). Pinned at the
-        # measured value so a REGRESSION still fails, without asserting a
-        # spread the product deliberately does not have.
-        floor = 5 if kind == "station" else max(4, len(cats) // 2)
+        # Stations were held to 5 while their cards came only from the engine's
+        # templated overlay. Six hand-authored station cards landed 2026-11-06,
+        # taking the measured spread to 10, so the exemption is gone and they
+        # are held to the general bar like every other list.
+        floor = max(4, len(cats) // 2)
         check(f"{kind}: page 1 spans several scenario categories",
               len(set(cats)) >= floor,
-              f"{len(set(cats))} distinct categories across {len(cats)} cards"
-              + (" (templated overlay, by decision)" if kind == "station" else ""))
+              f"{len(set(cats))} distinct categories across {len(cats)} cards")
 
     # ---------- 2. priorities untouched ----------
     for kind, (key, listfn, rankfn, detailfn) in LISTS.items():
@@ -259,14 +257,88 @@ def main() -> int:
           not wasted, f"{PAGE - len(wasted)}/{PAGE} clean"
           + (f" | wasting: {wasted}" if wasted else ""))
 
-    # The remaining blanks are stations with genuinely nothing else to say.
-    # Recorded as a number so it cannot silently grow: it goes DOWN when
-    # curated station cards are written, never up.
+    # Six stations had nothing but the telemetry card until cards were written
+    # for them on 2026-11-06. The cap was 6 then; it is 0 now, and a card
+    # removed or a new station reaching page 1 unwritten will fail here.
     telem_only = [sid for sid in [str(r["station_id"]) for r in R.get_station_risk_list()][:PAGE]
                   if ((R.get_station_detail(sid).get("ai_insights") or [{}])[0].get("category")
                       == "telemetry_risk")]
-    check("station: no more than 6 page-1 rows have only a telemetry card",
-          len(telem_only) <= 6, f"{len(telem_only)}/{PAGE} telemetry-only: {telem_only}")
+    check("station: no page-1 row falls back to the telemetry card",
+          not telem_only, f"{len(telem_only)}/{PAGE} telemetry-only"
+          + (f": {telem_only}" if telem_only else ""))
+
+    # ---------- 6d. the six station cards' claims, re-derived ----------
+    sdet = {r["station_id"]: R.get_station_detail(r["station_id"]) for r in R.get_station_risk_list()}
+    sdim = {k: (v.get("dimension_scores") or {}) for k, v in sdet.items()}
+
+    env = sorted((v["environment"], k) for k, v in sdim.items() if v.get("environment") is not None)
+    check("QIS012: lowest environment in the fleet, and the only one under 60",
+          env[0][1] == "QIS012" and env[0][0] < 60 <= env[1][0],
+          f"lowest {env[0][1]} {env[0][0]:.1f}, next {env[1][1]} {env[1][0]:.1f}")
+
+    chg = sorted((v["charging"], k) for k, v in sdim.items() if v.get("charging") is not None)
+    check("QIS014: only station at the 10.0 charging floor, next worst 43.9",
+          chg[0][1] == "QIS014" and chg[0][0] == 10.0 and chg[1][0] > 40,
+          f"floor {chg[0][1]} {chg[0][0]:.1f}, next {chg[1][1]} {chg[1][0]:.1f}")
+
+    rel = sorted((v["reliability"], k) for k, v in sdim.items() if v.get("reliability") is not None)
+    check("QIS012 / QIS026 are the two lowest on reliability",
+          {rel[0][1], rel[1][1]} == {"QIS012", "QIS026"},
+          f"{[(k, round(v, 1)) for v, k in rel[:3]]}")
+
+    bank = collections.defaultdict(list)
+    for c in R.list_charger_scores():
+        bank[str(c.get("charger_uid") or "").split("-CHG")[0]].append(c)
+    crit = {k: sum(1 for c in v if c.get("health_classification") == "CRITICAL") for k, v in bank.items()}
+    risky = {k: sum(1 for c in v if c.get("health_classification") in {"AT_RISK", "CRITICAL"})
+             for k, v in bank.items()}
+    check("QIS018: 4 CRITICAL chargers, more than any other station, and 15 of 15 at risk",
+          crit.get("QIS018") == 4 and risky.get("QIS018") == len(bank["QIS018"]) == 15
+          and max(v for k, v in crit.items() if k != "QIS018") == 1,
+          f"QIS018 {crit.get('QIS018')} CRITICAL / {risky.get('QIS018')} of {len(bank['QIS018'])} at risk; "
+          f"next highest CRITICAL {max(v for k, v in crit.items() if k != 'QIS018')}")
+
+    check("QIS014: one of five stations with all 15 chargers at risk",
+          risky.get("QIS014") == 15
+          and len([k for k in bank if risky[k] == len(bank[k]) == 15]) == 5,
+          f"all-at-risk stations: {sorted(k for k in bank if risky[k] == len(bank[k]) == 15)}")
+
+    healthy_ish = sum(1 for c in bank["QIS026"]
+                      if c.get("health_classification") in {"HEALTHY", "WATCH"})
+    check("QIS026: 13 of 15 chargers HEALTHY or WATCH despite the CRITICAL station score",
+          healthy_ish == 13 and sdet["QIS026"]["risk_category"] == "CRITICAL",
+          f"{healthy_ish}/15 healthy-or-watch, station {sdet['QIS026']['risk_category']}")
+
+    check("QIS025: 1 at-risk charger against QIS026's 2, and within 0.1 on risk",
+          risky.get("QIS025") == 1 and risky.get("QIS026") == 2
+          # round() before comparing: these are one-decimal scores, and the raw
+          # 82.4 - 82.3 is 0.10000000000000142 in binary float.
+          and round(abs(sdet["QIS025"]["risk_score"] - sdet["QIS026"]["risk_score"]), 1) <= 0.1,
+          f"QIS025 {risky.get('QIS025')} at risk @ {sdet['QIS025']['risk_score']}, "
+          f"QIS026 {risky.get('QIS026')} @ {sdet['QIS026']['risk_score']}")
+
+    check("QIS025: charging dimension materially healthier than its twin",
+          sdim["QIS025"]["charging"] > 80 > sdim["QIS026"]["charging"],
+          f"QIS025 {sdim['QIS025']['charging']:.1f} vs QIS026 {sdim['QIS026']['charging']:.1f}")
+
+    q1 = bank["QIS001"]
+    q1_risky = [c["charger_uid"] for c in q1 if c.get("health_classification") in {"AT_RISK", "CRITICAL"}]
+    q1_150 = [c["charger_uid"] for c in q1 if c.get("firmware_version") == "1.5.0"]
+    check("QIS001: the only 2 at-risk chargers are the only 2 on firmware 1.5.0, station still P4",
+          sorted(q1_risky) == sorted(q1_150) == ["QIS001-CHG10", "QIS001-CHG13"]
+          and sdet["QIS001"]["priority"] == "P4",
+          f"at-risk {sorted(q1_risky)}, on 1.5.0 {sorted(q1_150)}, station {sdet['QIS001']['priority']}")
+
+    # The cards must not move anything: contributes_uplift is False on all six.
+    moved = []
+    for sid in ["QIS012", "QIS014", "QIS018", "QIS026", "QIS025", "QIS001"]:
+        d = sdet[sid]
+        if d["risk_score"] != d["composite_risk_score"] or d["priority"] != d["composite_priority"]:
+            moved.append(sid)
+        if any(i.get("contributes_uplift") for i in curated_insights_for(sid)):
+            moved.append(f"{sid}(uplift=True)")
+    check("station cards are context only - no composite movement on any of the six",
+          not moved, "6/6 inert" + (f" | moved: {moved}" if moved else ""))
 
     # ---------- 7. claims added with the page-1 cards (2026-11-05) ----------
     v223 = [a for a, d in det.items() if d.get("firmware_version") == "2.2.3"]

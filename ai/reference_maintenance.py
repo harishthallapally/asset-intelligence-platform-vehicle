@@ -1942,6 +1942,148 @@ CURATED_INSIGHTS: dict[str, list[dict]] = {
             "note": "Stability 55.7, below the higher-ranked SA cohort's 60.3. Rate-based ranking is correct for triage and misleading for impact.",
         },
     ],
+
+    # ------------------------------------------------------------------
+    # Station cards for the six page-1 rows that had nothing but telemetry
+    # (2026-11-06).
+    #
+    # Stations are the one asset type whose insights are all DERIVED - a
+    # service date, a work-order log, a regional rollup, a climate norm. Six
+    # of the top fifteen by risk happened to trigger none of those four, so
+    # select_primary_insight() had only the telemetry card to return, and the
+    # UI suppresses that card because its headline is Risk + Priority +
+    # Likely Issue, all three already columns on the row. The Asset
+    # Background cell rendered empty on four of the fleet's six worst
+    # stations.
+    #
+    # Each card below therefore has to earn its place against those columns:
+    # it says something the row cannot. The pattern that keeps recurring is
+    # cross-asset - a station score is an aggregate, and the charger bank
+    # underneath it often tells a different story than the aggregate does.
+    #
+    # All six are contributes_uplift=False. These are readings of existing
+    # evidence, not new findings, so they must not move composite_* and
+    # through it the P1 counts. Every number is re-derived in
+    # scripts/verify_page1_scenarios.py rather than trusted.
+    # ------------------------------------------------------------------
+
+    "QIS012": [
+        {
+            "category": "environmental_outlier", "label": "Not a charger problem",
+            "severity": "HIGH", "basis": "dimension_profile", "contributes_uplift": False,
+            "headline": "The only station in the fleet with an environment score below 60 - and it reads 15.7",
+            "detail": (
+                "Every other station in the fleet scores at least 62.7 on environment; this one is at "
+                "15.7, a gap of 47 points to the next worst. The supporting measurements are the "
+                "fleet's extremes in both directions: temperature up 8.4C to 36.1C, where no other "
+                "station rose more than 4.5C or passed 32.5C, and humidity up to 81.9%, the highest "
+                "recorded. Kochi is coastal, so the humidity has somewhere to come from. What makes "
+                "this worth separating from the other three CRITICAL stations is the alert volume: "
+                "error events here went 9 to 20, against 17 to 156 at QIS018 and 17 to 157 at "
+                "QIS017. This station is not drowning in faults. It is overheating."
+            ),
+            "recommended_action": "Treat the HVAC as the single root cause - the swap-success fall to 72% and the 20 charger faults are downstream of it, and fixing them individually will not hold while the cabinet runs at 36C.",
+            "note": "Reliability is also the fleet's lowest at 28.8, which is consistent with a thermal cause rather than a second independent fault.",
+        },
+    ],
+
+    "QIS014": [
+        {
+            "category": "dimension_floor", "label": "Charging has bottomed out",
+            "severity": "HIGH", "basis": "dimension_profile", "contributes_uplift": False,
+            "headline": "The only station whose charging dimension has hit the 10.0 floor - the next worst is 43.9",
+            "detail": (
+                "Charging reads 10.0 here. No other station is below 43.9, so this is not the tail of "
+                "a distribution, it is a different state. The measurement behind it is charging "
+                "duration: 2,307s to 3,695s, 60% longer per charge, which is why only 6 of the 120 "
+                "batteries on site are ready. The charger bank agrees without exception - all 15 "
+                "units are AT_RISK or CRITICAL. That is not unique in itself (five stations are in "
+                "that state) but combined with a floored charging dimension and a 60% duration rise "
+                "it rules out the per-unit reading: fifteen independent charger faults do not arrive "
+                "in the same week."
+            ),
+            "recommended_action": "Investigate the incoming supply and the site's power distribution before raising work orders on individual chargers - the duration rise is station-wide.",
+            "note": "Humidity reached 81.2%, second only to QIS012. QIS014-CHG07 carries the one unit-level exception, a thermal fault on the site's single 1.5.0 build.",
+        },
+    ],
+
+    "QIS018": [
+        {
+            "category": "cross_asset_gap", "label": "The row and the bank disagree",
+            "severity": "HIGH", "basis": "cross_asset_correlation", "contributes_uplift": False,
+            "headline": "Scored on swap throughput, but all 15 chargers are at risk and 4 are CRITICAL - the most at any station",
+            "detail": (
+                "The station's likely issue reads throughput, and throughput did fall, 39 swaps to "
+                "26. Underneath it the charger bank is in a worse state than anywhere else in the "
+                "fleet: 15 of 15 at risk, 4 of them CRITICAL, where no other station has more than "
+                "one CRITICAL unit. The station's own weakest dimension is not throughput either - "
+                "it is reliability at 35, against throughput's 52. Error events went 17 to 156 and "
+                "critical alerts 8 to 109. A throughput number is what a reader sees first, and on "
+                "this station it is the symptom of a charger bank that cannot keep packs ready."
+            ),
+            "recommended_action": "Run this as one site investigation into the charger bank, not as a swap-queue bottleneck - the queue is long because only 6 of 120 packs are ready.",
+            "note": "QIS018-CHG14 carries the site-cluster finding for the bank itself; this card is the station-level reading of the same evidence.",
+        },
+    ],
+
+    "QIS026": [
+        {
+            "category": "source_mismatch", "label": "The alerts are not coming from the chargers",
+            "severity": "HIGH", "basis": "cross_asset_correlation", "contributes_uplift": False,
+            "headline": "Flagged CRITICAL on alert frequency while 13 of its 15 chargers are HEALTHY or WATCH",
+            "detail": (
+                "Critical alerts rose 7 to 89, nearly thirteen-fold, and reliability sits at 30.9, "
+                "the second lowest in the fleet. The obvious next step is the charger bank, and the "
+                "charger bank does not support it: 8 of the 15 units are HEALTHY and 5 are WATCH. "
+                "Charger fault events rose only 3 to 13 over the same period - the alerts are "
+                "outrunning the faults by roughly seven to one. Whatever is generating them is at "
+                "station level: dock doors, peripheral sensors or the site's own connectivity, none "
+                "of which are scored per charger."
+            ),
+            "recommended_action": "Pull the raw alert log and group it by source before dispatching to the charger bank - the two at-risk units do not account for 89 critical alerts.",
+            "note": "The two exceptions, CHG11 and CHG15, are the site's only 1.5.0 units and carry their own finding - a separate problem from the alert volume, not an explanation of it.",
+        },
+    ],
+
+    "QIS025": [
+        {
+            "category": "paired_comparison", "label": "Same score as QIS026, different cause",
+            "severity": "MODERATE", "basis": "cross_asset_correlation", "contributes_uplift": False,
+            "headline": "Within 0.1 of QIS026 on risk with the same likely issue, but only 1 at-risk charger against its 2",
+            "detail": (
+                "Risk 82.3 against QIS026's 82.4, the same reliability-driven likely issue, both in "
+                "Karnataka - close enough that they will usually be dispatched together. The "
+                "composition is not the same. Critical alerts here rose 7 to 92, slightly MORE than "
+                "QIS026's 89, while charger fault events rose only 3 to 6, the smallest rise of any "
+                "station on page 1. That is roughly fifteen critical alerts per charger fault, the "
+                "widest ratio among the stations reporting both, and it makes this the clearest "
+                "evidence in the fleet that the alert volume at these two sites is not charger-"
+                "sourced. Charging is also healthy here at 82.4, where QIS026 reads 59.7."
+            ),
+            "recommended_action": "Use this station as the control when investigating QIS026 - near-identical score, near-identical alert count, a materially healthier charger bank.",
+            "note": "5 of 120 batteries ready, among the lowest in the fleet, which is a consequence of throughput falling 39 to 27 rather than a separate fault.",
+        },
+    ],
+
+    "QIS001": [
+        {
+            "category": "aggregate_blind_spot", "label": "Clean at station level, not at unit level",
+            "severity": "MODERATE", "basis": "cross_asset_correlation", "contributes_uplift": False,
+            "headline": "Reads 'no significant risk' at P4, yet both of its firmware 1.5.0 chargers are at risk",
+            "detail": (
+                "Health 86.3, risk 28.8, P4 - by every station-level measure this site is fine, and "
+                "it will sit on page 1 only because the fleet is small. Two of its 15 chargers are "
+                "AT_RISK, and they are exactly the two running firmware 1.5.0: CHG10 and CHG13. All "
+                "13 units on 1.4.2 are clear. A station score is an average over 15 docks, so a "
+                "two-unit problem moves it by almost nothing - charger fault events did rise 3 to "
+                "11 here, which is the only trace of it in the station row. This is the case the "
+                "fleet-wide 1.5.0 correlation is built from, visible at a station nobody would "
+                "open."
+            ),
+            "recommended_action": "Roll CHG10 and CHG13 back to 1.4.2 on the next routine visit - there is no urgency at station level and no reason to wait for one either.",
+            "note": "QIS002 reproduces the same two-of-fifteen split independently. Deliberately does not raise this station's priority: nothing at station scope has gone wrong.",
+        },
+    ],
 }
 
 
