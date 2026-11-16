@@ -70,8 +70,21 @@ OFFLINE_COMMUNICATION_STATUS = "OFFLINE"
 
 
 def build_charger_asset_id(df: pd.DataFrame) -> pd.Series:
-    """Composite, fleet-unique charger key - see the module docstring."""
-    return df["station_id"].astype(str) + "-" + df["charger_id"].astype(str)
+    """Fleet-unique charger key - see the module docstring.
+
+    "<station_id>-<charger_id>" for a charger that sits in a station's dock,
+    because charger_id is only unique within a station. A STANDALONE charger
+    belongs to no station and no dock (fleet depots, customer sites, roadside
+    kiosks - see scripts/generate_standalone_chargers.py): its station_id is
+    null and its charger_id is already fleet-unique, so the key is the
+    charger_id alone. Prefixing those with the string "nan" would be the
+    silent failure here - they would score perfectly well under a key that
+    matches nothing in the registry.
+    """
+    station = df["station_id"].astype("string")
+    charger = df["charger_id"].astype("string")
+    standalone = station.isna() | (station.str.strip() == "")
+    return (charger.where(standalone, station + "-" + charger)).astype(str)
 
 
 def build_charger_load_daily(charger_data: pd.DataFrame) -> pd.DataFrame:

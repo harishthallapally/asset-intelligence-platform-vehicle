@@ -18,6 +18,7 @@ import re
 from collections import Counter
 from datetime import date, datetime
 
+import numpy as np
 import pandas as pd
 
 from ai.asset_config import asset_models
@@ -51,6 +52,7 @@ from ai.engines.station_insights import (
 from ai.features.baselines import compute_baselines, compute_latest_window, compute_trends
 from ai.features.battery_engineering import BATTERY_BASELINE_METRICS, TREND_METRICS
 from ai.features.battery_pipeline import BATTERY_MAX_METRICS
+from ai.features.charger_engineering import build_charger_asset_id
 from ai.reference import location_for_station
 from backend.config import settings
 
@@ -1395,10 +1397,12 @@ def _build_charger_status() -> pd.DataFrame:
     what a status KPI should mean; 2h is a reasonable "currently an issue"
     window, tuned against this dataset's actual fault frequency).
     """
-    roster = _safe_load("station_dock_master")
+    cols = ["charger_uid", "charger_id", "dock_id", "station_id", "standalone",
+            "online", "faulty", "last_seen"]
+    roster = _charger_registry()
     if roster.empty:
-        return pd.DataFrame(columns=["charger_id", "dock_id", "station_id", "online", "faulty", "last_seen"])
-    roster = roster[["charger_id", "dock_id", "station_id"]].drop_duplicates()
+        return pd.DataFrame(columns=cols)
+    roster = roster[["charger_uid", "charger_id", "dock_id", "station_id", "standalone"]].drop_duplicates()
 
     charger_data = _safe_load("charger_data")
     if charger_data.empty:
@@ -1406,30 +1410,36 @@ def _build_charger_status() -> pd.DataFrame:
         df["online"] = False
         df["faulty"] = False
         df["last_seen"] = None
-        return df
+        return df[cols]
 
-    # charger_id is only unique WITHIN a station (see _add_asset_id()'s
-    # docstring in ai/features/engineering.py) - every groupby/merge below
-    # keys on (station_id, charger_id) together, or a multi-station fleet
-    # where two stations both have a "CHG01" would blend their telemetry.
+    # Keyed on charger_uid throughout. charger_id alone is only unique WITHIN
+    # a station (see _add_asset_id()'s docstring in ai/features/
+    # engineering.py), so this used to group on (station_id, charger_id) - but
+    # a standalone charger's station_id is null, and groupby drops null keys
+    # by default, which silently left every standalone unit reading offline
+    # with no last_seen. build_charger_asset_id() already resolves both cases
+    # into one fleet-unique key, so use it and key on the one column.
+    charger_data = charger_data.copy()
+    charger_data["charger_uid"] = build_charger_asset_id(charger_data)
+
     max_ts = charger_data["timestamp"].max()
     recent = charger_data[charger_data["timestamp"] >= max_ts - pd.Timedelta(hours=CHARGER_FAULT_WINDOW_HOURS)]
     faulty_by_charger = (
-        recent.groupby(["station_id", "charger_id"])["fault_code"]
+        recent.groupby("charger_uid")["fault_code"]
         .apply(lambda s: bool(s.notna().any()))
         .rename("faulty")
         .reset_index()
     )
 
-    latest_idx = charger_data.groupby(["station_id", "charger_id"])["timestamp"].idxmax()
-    latest = charger_data.loc[latest_idx, ["station_id", "charger_id", "communication_status", "timestamp"]]
+    latest_idx = charger_data.groupby("charger_uid")["timestamp"].idxmax()
+    latest = charger_data.loc[latest_idx, ["charger_uid", "communication_status", "timestamp"]]
 
-    df = roster.merge(latest, on=["station_id", "charger_id"], how="left")
+    df = roster.merge(latest, on="charger_uid", how="left")
     df["online"] = df["communication_status"] == "ONLINE"  # NaN (never reported) -> False, correctly
-    df = df.merge(faulty_by_charger, on=["station_id", "charger_id"], how="left")
+    df = df.merge(faulty_by_charger, on="charger_uid", how="left")
     df["faulty"] = df["faulty"].fillna(False).astype(bool)
     df["last_seen"] = df["timestamp"].apply(_sanitize)
-    return df[["charger_id", "dock_id", "station_id", "online", "faulty", "last_seen"]]
+    return df[cols]
 
 
 def list_chargers(insights_only: bool = False) -> list[dict]:
@@ -1452,13 +1462,12 @@ def list_chargers(insights_only: bool = False) -> list[dict]:
     score_cols = [
         c
         for c in CHARGER_SCORE_COLUMNS
-        if c not in ("charger_id", "station_id", "dock_id", "online", "faulty")
+        if c not in ("charger_uid", "charger_id", "station_id", "dock_id",
+                     "standalone", "online", "faulty")
     ]
-    df = status.merge(
-        scores[["station_id", "charger_id", *score_cols]],
-        on=["station_id", "charger_id"],
-        how="left",
-    )
+    # On charger_uid, not (station_id, charger_id) - a standalone charger has
+    # no station, and both frames already carry the resolved uid.
+    df = status.merge(scores[["charger_uid", *score_cols]], on="charger_uid", how="left")
     return _with_insight_flag(_records(df), "charger_uid", insights_only)
 
 
@@ -2599,6 +2608,16 @@ CHARGER_SCORE_COLUMNS = [
     "charger_id",
     "station_id",
     "dock_id",
+    # True for a charger that belongs to no station and no dock. station_id
+    # and dock_id are null on those rows, so a consumer rendering a station
+    # column gets nothing to render - branch on this flag, which says what is
+    # meant, rather than on a null.
+    "standalone",
+    "site_code",
+    "site_name",
+    "site_type",
+    "commissioned_date",
+    "rated_power_kw",
     "location",
     "firmware_version",
     "manufacture_date",
@@ -2619,29 +2638,82 @@ CHARGER_SCORE_COLUMNS = [
 ]
 
 
+STANDALONE_REGISTRY_COLUMNS = [
+    "site_code", "site_name", "site_type", "commissioned_date", "rated_power_kw",
+]
+
+
 def _charger_registry() -> pd.DataFrame:
-    """All registered chargers with their composite uid + station/dock context.
+    """Every registered charger, from BOTH registries.
+
+    A charger is registered if it is wired to a dock (station_dock_master) or
+    if it stands alone (standalone_charger_master - fleet depots, customer
+    sites, roadside kiosks; see scripts/generate_standalone_chargers.py).
+    Until the second source existed a charger could only be born from a dock
+    row, which made "charger" a child of "station" rather than an asset type
+    in its own right.
+
     `charger_uid` matches the key the charger engines score on (see
-    ai/features/charger_engineering.py's build_charger_asset_id())."""
+    ai/features/charger_engineering.py's build_charger_asset_id()): composite
+    for a station-bound unit, the bare charger_id for a standalone one, whose
+    id is already fleet-unique. `standalone` is the flag every caller should
+    branch on - never "is station_id null", which is the same question asked
+    less clearly.
+    """
+    cols = ["charger_uid", "charger_id", "station_id", "dock_id", "standalone",
+            "location", *STANDALONE_REGISTRY_COLUMNS]
+    frames = []
+
     sdm = _safe_load("station_dock_master")
-    if sdm.empty:
-        return pd.DataFrame(columns=["charger_uid", "charger_id", "station_id", "dock_id"])
-    df = sdm[["station_id", "dock_id", "charger_id"]].drop_duplicates().copy()
-    df["charger_uid"] = df["station_id"].astype(str) + "-" + df["charger_id"].astype(str)
-    return df
+    if not sdm.empty:
+        df = sdm[["station_id", "dock_id", "charger_id"]].drop_duplicates().copy()
+        df["charger_uid"] = df["station_id"].astype(str) + "-" + df["charger_id"].astype(str)
+        df["standalone"] = False
+        df["location"] = df["station_id"].map(location_for_station)
+        for c in STANDALONE_REGISTRY_COLUMNS:
+            df[c] = None
+        frames.append(df)
+
+    sa = _safe_load("standalone_charger_master")
+    if not sa.empty:
+        df = sa.drop_duplicates(subset=["charger_id"]).copy()
+        df["charger_uid"] = df["charger_id"].astype(str)
+        # Null, not "" - these units are at no station and in no dock, and a
+        # consumer that prints the value should print nothing, not a blank
+        # that looks like a lookup failure.
+        df["station_id"] = None
+        df["dock_id"] = None
+        df["standalone"] = True
+        for c in STANDALONE_REGISTRY_COLUMNS:
+            if c not in df.columns:
+                df[c] = None
+        frames.append(df[[c for c in cols if c in df.columns]])
+
+    if not frames:
+        return pd.DataFrame(columns=cols)
+    out = pd.concat(frames, ignore_index=True)
+    for c in cols:
+        if c not in out.columns:
+            out[c] = None
+    return out[cols]
 
 
 def get_charger_scores_overview() -> pd.DataFrame:
     df = _charger_registry()
     if df.empty:
         return pd.DataFrame(columns=CHARGER_SCORE_COLUMNS)
-    df["location"] = df["station_id"].map(location_for_station)
+    # location is resolved inside _charger_registry() now - a station-bound
+    # charger takes its station's, a standalone one carries its own site
+    # address, and mapping station_id here would blank the second group.
 
     status = get_charger_status()
     if not status.empty:
+        # Keyed on charger_uid, not (station_id, charger_id): a standalone
+        # charger has no station, and a merge on a null key is a coin toss
+        # across pandas versions.
         df = df.merge(
-            status[["station_id", "charger_id", "online", "faulty"]],
-            on=["station_id", "charger_id"],
+            status[["charger_uid", "online", "faulty"]],
+            on="charger_uid",
             how="left",
         )
     df["online"] = df.get("online", pd.Series(False, index=df.index)).fillna(False).astype(bool)
@@ -2691,6 +2763,45 @@ def get_charger_scores_overview() -> pd.DataFrame:
     reg = _unit_registry_frame(df["charger_uid"], _charger_firmware_by_uid())
     if not reg.empty:
         df = df.merge(reg, left_on="charger_uid", right_index=True, how="left")
+    df = _apply_standalone_lifecycle(df)
+    return df
+
+
+def _apply_standalone_lifecycle(df: pd.DataFrame) -> pd.DataFrame:
+    """Replace the synthesized manufacture/warranty dates on standalone
+    chargers with ones derived from the commissioning date they actually
+    carry.
+
+    _unit_registry_frame() hashes the unit id into a plausible manufacture
+    date, which is the right answer for a station-bound charger - the dataset
+    records no real one. A standalone unit DOES have a real date in
+    standalone_charger_master, and the synthesized one contradicted it:
+    CHG-BHI-02 came back manufactured 2024-07-18 and commissioned 2023-11-02,
+    eight months before it was built. Same warranty arithmetic as the
+    synthesized path, so the two populations stay comparable.
+    """
+    if df.empty or "standalone" not in df.columns or "commissioned_date" not in df.columns:
+        return df
+    mask = df["standalone"].fillna(False).astype(bool) & df["commissioned_date"].notna()
+    if not mask.any():
+        return df
+
+    as_of = _asset_warranty_asof()
+    commissioned = pd.to_datetime(df.loc[mask, "commissioned_date"], errors="coerce")
+    # Built a month before it was installed - the same 30-day lead the
+    # synthesized path puts between manufacture and warranty start.
+    manufacture = commissioned - pd.Timedelta(days=30)
+    months = df.loc[mask, "warranty_months"].fillna(36).astype(float)
+    end = commissioned + pd.to_timedelta(months * 30.44, unit="D")
+
+    df.loc[mask, "manufacture_date"] = manufacture.dt.date.astype(str)
+    df.loc[mask, "warranty_end"] = end.dt.date.astype(str)
+    if as_of is not None:
+        days_left = (end - as_of).dt.days
+        df.loc[mask, "warranty_status"] = np.where(
+            days_left <= 0, "EXPIRED",
+            np.where(days_left <= WARRANTY_EXPIRING_SOON_DAYS, "EXPIRING_SOON", "IN_WARRANTY"),
+        )
     return df
 
 
@@ -4099,7 +4210,12 @@ def _charger_firmware_by_uid() -> pd.Series:
     if cd.empty or "firmware_version" not in cd.columns:
         return pd.Series(dtype=object)
     df = cd[["station_id", "charger_id", "firmware_version"]].copy()
-    df["charger_uid"] = df["station_id"].astype(str) + "-" + df["charger_id"].astype(str)
+    # build_charger_asset_id(), not a second inline copy of the rule: a
+    # standalone charger has no station, so the composite form produced
+    # "<NA>-CHG-BHI-02", which matched nothing and left every standalone unit
+    # with a null firmware_version - and therefore invisible to the 1.5.0
+    # version-risk rollup, the one place the build is actually judged.
+    df["charger_uid"] = build_charger_asset_id(df)
     return df.groupby("charger_uid")["firmware_version"].agg(
         lambda x: x.mode().iloc[0] if not x.mode().empty else None
     )

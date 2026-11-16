@@ -2065,6 +2065,73 @@ CURATED_INSIGHTS: dict[str, list[dict]] = {
         },
     ],
 
+    # ------------------------------------------------------------------
+    # Standalone chargers (2026-11-16) - units that belong to no swap
+    # station and no dock. See scripts/generate_standalone_chargers.py.
+    #
+    # Both of these reached the charger page 1 on their own risk score,
+    # which is why they need cards: the page-1 rule is that every visible
+    # row carries one. They are also the two most useful cards in the
+    # charger set, because each says something a station-bound unit
+    # structurally cannot.
+    # ------------------------------------------------------------------
+
+    "CHG-BHI-02": [
+        {
+            "category": "shared_supply", "label": "A site fault with no station to report it",
+            "severity": "HIGH", "basis": "site_correlation", "contributes_uplift": False,
+            "headline": "All 8 chargers on this customer's feed sit at the supply floor - the only 8 in a fleet of 423",
+            "detail": (
+                "Every one of the eight units at Bhiwandi reads 10.0 on the supply dimension, and "
+                "they are the only eight chargers in the fleet that do. Supply is scored from "
+                "input-voltage variability, which here went from 2.30V to 10.03V - the feed is "
+                "swinging, not merely sagging. Eight units failing the same way on the same "
+                "incoming supply is one fault, not eight. The reason it matters that this is a "
+                "customer site rather than a swap station: there is no station score, no station "
+                "likely-issue and no station row anywhere above these units. On a QIS site the "
+                "station engine would have raised a site-wide finding; here the only thing that "
+                "can see the pattern is the charger engine reading its own 8 units."
+            ),
+            "recommended_action": "Raise this with the site operator as one incoming-supply investigation - a per-charger work order would send eight engineers to fix a substation.",
+            "note": "Rated 11kW per unit, commissioned 2023-11-02. The supply dimension is weighted lowest of the five precisely because an unstable feed is usually a site problem rather than a charger fault - which is the correct reading here.",
+        },
+        {
+            "category": "stacked_causes", "label": "Two independent faults on one unit",
+            "severity": "MODERATE", "basis": "firmware_correlation", "contributes_uplift": False,
+            "headline": "The site's worst unit by 14 points - and its only one on firmware 1.5.0",
+            "detail": (
+                "Risk 80.6 against the next-worst Bhiwandi unit at 66.6, and health 48.4 makes it "
+                "the only CRITICAL charger at the site. The supply fault does not explain the gap: "
+                "all eight units share it equally, at the same 10.0 floor. What is different here "
+                "is the second fault stacked on top - efficiency is also at the floor, 95.9% to "
+                "87.5%, and this is the only Bhiwandi unit running 1.5.0 while the other seven run "
+                "1.4.2. Across the standalone fleet all 3 units on 1.5.0 are at risk against 13 of "
+                "36 on 1.4.2, which matches what the station-bound bank shows."
+            ),
+            "recommended_action": "Roll this unit back to 1.4.2 as a separate action from the site supply work - neither fix addresses the other.",
+            "note": "A single unit is not evidence about a build; it is consistent with the 43-of-43 rate the station-bound 1.5.0 cohort already shows, which is why it is reported as corroboration rather than as a finding.",
+        },
+    ],
+
+    "CHG-CHN-06": [
+        {
+            "category": "no_cabinet_hvac", "label": "No station HVAC to sit behind",
+            "severity": "HIGH", "basis": "dimension_profile", "contributes_uplift": False,
+            "headline": "Thermal at the 10.0 floor - 1 of only 3 chargers in a fleet of 423, and the only standalone one",
+            "detail": (
+                "Charger temperature went from 42.3C to 54.8C, taking the thermal dimension to the "
+                "10.0 floor. Three of the fleet's 423 chargers are there and this is the only one "
+                "outside a swap station. That is the point rather than a coincidence: a station "
+                "cabinet has HVAC, and QIS012's own station card is about exactly that HVAC "
+                "failing. An open yard at a port has none - no compressor to inspect, no thermostat "
+                "to replace, nothing for the station environmental engine to score even if one "
+                "existed here. All six Chennai units show the same thermal lead, this one worst."
+            ),
+            "recommended_action": "Treat as a siting problem first - shade, enclosure or forced airflow for the yard - before replacing any charger-side cooling component.",
+            "note": "Commissioned 2023-06-09, rated 11kW, coastal. The other five units at the site range 15.3 to 34.5 on thermal, so the site reads as a condition rather than one failing unit.",
+        },
+    ],
+
     "QIS001": [
         {
             "category": "aggregate_blind_spot", "label": "Clean at station level, not at unit level",

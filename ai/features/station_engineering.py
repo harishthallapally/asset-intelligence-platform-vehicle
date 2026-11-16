@@ -62,6 +62,11 @@ def build_station_charging_daily(charger_data: pd.DataFrame) -> pd.DataFrame:
     station rather than per-dock - "Charging duration ↑" from requirements
     §6.4."""
     df = charger_data.copy()
+    # Standalone chargers (no station, no dock - see
+    # scripts/generate_standalone_chargers.py) share this table with the
+    # station-bound ones. groupby() would drop their null key anyway, but
+    # relying on that is how a future dropna=False quietly invents a station.
+    df = df[df["station_id"].notna() & (df["station_id"].astype(str).str.strip() != "")]
     df["date"] = df["timestamp"].dt.date
     df = df.rename(columns={"station_id": "asset_id"})
     # Precomputed boolean + native "sum", not a `lambda` inside .agg() - see

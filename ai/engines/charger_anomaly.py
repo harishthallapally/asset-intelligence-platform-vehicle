@@ -14,7 +14,15 @@ CHARGER_ANOMALY_CHECKS = [
     ("efficiency_mean", "low_bad", "Charging efficiency decreasing"),
     ("output_power_mean", "low_bad", "Output power declining"),
     ("output_current_std", "either", "Output current variability increasing"),
-    ("input_voltage_std", "either", "Input supply voltage unstable"),
+    # "variability", not a bare "unstable": describe_signal() renders a label
+    # as "<subject> increased from A to B" with the metric's own unit, so the
+    # old wording produced "Input supply voltage increased from 2.30V to
+    # 10.03V" on a 230V feed - which reads as the level collapsing rather than
+    # the standard deviation rising. Its sibling output_current_std already
+    # says "variability" for exactly this reason. signal_subject() keys the
+    # attribution boost in ai/engines/charger_risk.py off the subject, so that
+    # label is renamed in lockstep or the +25 silently stops firing.
+    ("input_voltage_std", "either", "Input supply voltage variability increasing"),
     ("fault_count", "high_bad", "Charger fault events increasing"),
     ("offline_rate", "high_bad", "Charger connectivity degrading"),
 ]

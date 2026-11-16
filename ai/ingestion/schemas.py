@@ -89,6 +89,27 @@ TABLE_SCHEMAS: dict[str, list[str]] = {
     # --- 2W EV (Phase 1 addendum) -----------------------------------------
     # Optional tables: see OPTIONAL_CSV_FILES below. A dataset without them
     # is a valid QIS-only dataset, not a broken one.
+    #
+    # Chargers that belong to no swap station and no dock - fleet depots,
+    # customer sites, roadside kiosks. station_dock_master is the registry for
+    # station-bound chargers; this is the registry for the rest, and the two
+    # are unioned in backend/repository.py's _build_charger_status(). Their
+    # telemetry lands in charger_data with station_id/dock_id/battery_id null,
+    # so the charger engines score them unchanged while the dock, battery and
+    # station pipelines exclude them. Optional, so the four QIS-only datasets
+    # already in data/raw_datasets/ stay valid.
+    "standalone_charger_master": [
+        "charger_id",
+        "site_code",
+        "site_name",
+        "site_type",
+        "city",
+        "state",
+        "location",
+        "commissioned_date",
+        "rated_power_kw",
+        "firmware_version",
+    ],
     "vehicle_master": [
         "asset_id",
         "asset_sub_type",
@@ -280,6 +301,7 @@ CSV_FILES: dict[str, str] = {
 # (the "is this directory a usable dataset?" check behind GET /demo/datasets)
 # from CSV_FILES, and an optional table must never make a dataset unusable.
 OPTIONAL_CSV_FILES: dict[str, str] = {
+    "standalone_charger_master": "standalone_charger_master.csv",
     "vehicle_master": "vehicle_master.csv",
     "vehicle_telemetry": "vehicle_telemetry.csv",
     "app_cohort_master": "app_cohort_master.csv",
@@ -351,6 +373,15 @@ TIMESTAMP_COLUMNS: dict[str, list[str]] = {
 # never as merge keys - category dtype supports that natively.
 CSV_DTYPES: dict[str, dict[str, str]] = {
     "charger_data": {
+        # Standalone chargers (no station, no dock) leave these three empty,
+        # so the column holds both strings and NaN and pandas picks the dtype
+        # per CHUNK - which is what the "Columns (1,2,4) have mixed types"
+        # warning on load was reporting. Pinned to the nullable string dtype:
+        # the value is genuinely absent on those rows, and these are join
+        # keys, so an inferred float NaN column would merge against nothing.
+        "station_id": "string",
+        "dock_id": "string",
+        "battery_id": "string",
         "input_voltage_v": "float32",
         "input_current_a": "float32",
         "input_power_kw": "float32",

@@ -387,7 +387,17 @@ class ChargerStatus(BaseModel):
     charger_uid: str | None = None
     dock_id: str | None = None
     station_id: str | None = None
-    location: str | None = None  # "City, State" - see ai/reference.py
+    location: str | None = None  # "City, State", or the site address for a standalone unit
+    # ---- standalone chargers (no station, no dock) ----
+    # True for a unit at a fleet depot, customer site, roadside kiosk or yard
+    # rather than in a station's dock. station_id and dock_id are null on
+    # those rows, so render off this flag rather than off a missing station.
+    standalone: bool = False
+    site_code: str | None = None       # WFD / BHI / GGN / HSR / CHN / PNQ
+    site_name: str | None = None       # "Bhiwandi Logistics Park"
+    site_type: str | None = None       # fleet_depot | customer_site | roadside_kiosk | logistics_yard | plant
+    commissioned_date: str | None = None
+    rated_power_kw: float | None = None
     online: bool
     faulty: bool
     last_seen: str | None = None
@@ -762,15 +772,29 @@ class ChargerBatteryHistoryEntry(BaseModel):
 
 
 class ChargerScoreSummary(BaseModel):
-    """One row of the charger risk-ranked list. `charger_uid` is the
-    fleet-unique "<station_id>-<charger_id>" key the scoring engines use -
-    `charger_id` alone repeats across stations."""
+    """One row of the charger risk-ranked list.
+
+    `charger_uid` is the fleet-unique key the scoring engines use:
+    "<station_id>-<charger_id>" for a charger in a station's dock, because
+    `charger_id` alone repeats across stations - and the bare `charger_id` for
+    a STANDALONE charger, which belongs to no station and whose id is already
+    fleet-unique. See the `standalone` field below."""
 
     charger_uid: str
     charger_id: str | None = None
     station_id: str | None = None
     dock_id: str | None = None
-    location: str | None = None  # "City, State" - see ai/reference.py
+    location: str | None = None  # "City, State", or the site address for a standalone unit
+    # ---- standalone chargers (no station, no dock) ----
+    # True for a unit at a fleet depot, customer site, roadside kiosk or yard
+    # rather than in a station's dock. station_id and dock_id are null on
+    # those rows, so render off this flag rather than off a missing station.
+    standalone: bool = False
+    site_code: str | None = None       # WFD / BHI / GGN / HSR / CHN / PNQ
+    site_name: str | None = None       # "Bhiwandi Logistics Park"
+    site_type: str | None = None       # fleet_depot | customer_site | roadside_kiosk | logistics_yard | plant
+    commissioned_date: str | None = None
+    rated_power_kw: float | None = None
     firmware_version: str | None = None
     manufacture_date: str | None = None
     warranty_months: float | None = None

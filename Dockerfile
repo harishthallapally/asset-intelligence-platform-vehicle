@@ -49,13 +49,17 @@ COPY . .
 # Order matters: the vehicle and app generators both read station ids out of
 # station_dock_master.csv.gz, so the QIS generator has to run first. The QIS
 # generator creates the dataset directory itself, which is why .dockerignore
-# can exclude it outright.
+# can exclude it outright. The standalone-charger generator runs second
+# because it APPENDS into charger_data.csv.gz - running it before the QIS
+# generator would have its rows overwritten, and running it twice is safe
+# (it drops any rows already there before appending).
 #
 # Verified before this landed: all 13 files come out byte-identical (sha256 of
 # the decompressed contents) to the ones committed under
 # data/raw_datasets/multi_station_cloud, so the deployed demo is the same
 # dataset that was validated, not a re-roll of it.
 RUN python3 scripts/generate_multi_station_dataset.py --cloud \
+ && python3 scripts/generate_standalone_chargers.py \
  && python3 scripts/generate_vehicle_dataset.py \
  && python3 scripts/generate_app_dataset.py
 

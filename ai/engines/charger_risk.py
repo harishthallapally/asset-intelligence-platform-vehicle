@@ -56,7 +56,7 @@ UNAMBIGUOUS_SIGNAL_CATEGORY = {
     "Charger temperature increasing": "thermal",
     "Output power declining": "power_delivery",
     "Charging efficiency decreasing": "efficiency_loss",
-    "Input supply voltage unstable": "supply_quality",
+    "Input supply voltage variability increasing": "supply_quality",
     "Charger connectivity degrading": "reliability",
 }
 UNAMBIGUOUS_SIGNAL_BOOST = 25.0

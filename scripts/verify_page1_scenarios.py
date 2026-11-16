@@ -122,9 +122,19 @@ def main() -> int:
     # ---------- 4. charger claims: the QIS018 / QIS017 clusters ----------
     ch = R.list_charger_scores()
     scored = [c for c in ch if c.get("risk_score") is not None]
-    badn = sum(1 for c in scored if c.get("health_classification") in ("CRITICAL", "AT_RISK"))
-    check("charger: fleet CRITICAL/AT_RISK rate is 114 of 384",
-          (badn, len(scored)) == (114, 384), f"{badn} of {len(scored)}")
+    # Split by population rather than bumped to a new fleet total. Standalone
+    # chargers (2026-11-16) added 40 units, and the useful assertion is that
+    # the station-bound bank is EXACTLY where it was - 114 of 384 - because
+    # that is what proves the new population changed nothing underneath it.
+    sb = [c for c in scored if not c.get("standalone")]
+    sa = [c for c in scored if c.get("standalone")]
+    badn = sum(1 for c in sb if c.get("health_classification") in ("CRITICAL", "AT_RISK"))
+    check("charger: station-bound CRITICAL/AT_RISK rate is unchanged at 114 of 384",
+          (badn, len(sb)) == (114, 384), f"{badn} of {len(sb)}")
+    bad_sa = sum(1 for c in sa if c.get("health_classification") in ("CRITICAL", "AT_RISK"))
+    check("charger: 39 of the 40 standalone units are scored, 16 at risk",
+          (bad_sa, len(sa)) == (16, 39), f"{bad_sa} of {len(sa)} scored "
+          f"({40 - len(sa)} registry-only)")
 
     for sid, want_eff in (("QIS018", 15), ("QIS017", 14)):
         units = [c for c in ch if str(c["charger_uid"]).startswith(sid + "-")]
@@ -379,12 +389,19 @@ def main() -> int:
           f"{int((hb['thermal_score'] <= 10.0).sum())} of {len(hb)}")
 
     hc = R._safe_load("charger_health_scores")
+    # Station-bound only, for the same reason as the rate check above: these
+    # counts are claims made in curated cards about the QIS charger bank, and
+    # pooling the standalone units into them would make a card's "95 of 384"
+    # quietly false while the check still passed.
+    sb_uids = {str(c["charger_uid"]) for c in ch if not c.get("standalone")}
+    hc_sb = hc[hc["asset_id"].astype(str).isin(sb_uids)] if "asset_id" in hc.columns \
+        else hc[hc["charger_uid"].astype(str).isin(sb_uids)]
     for col, want, label in (("thermal_score", 2, "thermal"),
                              ("reliability_score", 10, "reliability"),
                              ("efficiency_score", 95, "efficiency")):
-        got = int((hc[col] <= 10.0).sum())
-        check(f"charger: {want} of 384 units at the {label} floor",
-              got == want and len(hc) == 384, f"{got} of {len(hc)}")
+        got = int((hc_sb[col] <= 10.0).sum())
+        check(f"charger: {want} of 384 station-bound units at the {label} floor",
+              got == want and len(hc_sb) == 384, f"{got} of {len(hc_sb)}")
 
     q26 = {u: R.get_charger_detail(u) for u in
            sorted(str(c["charger_uid"]) for c in ch if str(c["charger_uid"]).startswith("QIS026-"))}
