@@ -36,8 +36,14 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from backend import repository as R  # noqa: E402
 
 # Expected shape of the other asset types. These are the numbers that must NOT
-# move: 26 stations, 3,124 packs, 200 vehicles, 115 cohorts, 710 dock assets.
-UNCHANGED = {"station": 26, "battery": 3124, "vehicle": 200, "app": 115}
+# move: 26 stations, 3,124 packs, 200 vehicles, 120 cohorts, 710 dock assets.
+#
+# Both modes count the FULL registry for each type, which is what list_apps()
+# and GET /apps return. The first live run of this script compared /apps (120,
+# NOT_SCORED cohorts included) against get_app_risk_list() (115, scored only)
+# and reported a regression that did not exist - two different questions, one
+# label.
+UNCHANGED = {"station": 26, "battery": 3124, "vehicle": 200, "app": 120}
 STANDALONE_TOTAL = 40
 STANDALONE_SCORED = 39
 DARK_UNIT = "CHG-PNQ-07"
@@ -74,10 +80,10 @@ def main() -> int:
     else:
         chargers = R.list_charger_scores()
         counts = {
-            "station": len(R.get_station_risk_list()),
-            "battery": len(R.get_battery_risk_list()),
-            "vehicle": len(R.get_vehicle_risk_list()),
-            "app": len(R.get_app_risk_list()),
+            "station": len(R.list_station_scores()),
+            "battery": len(R.list_batteries()),
+            "vehicle": len(R.list_vehicles()),
+            "app": len(R.list_apps()),
         }
         detail_of = R.get_charger_detail
 
@@ -176,22 +182,28 @@ def main() -> int:
     check("HSR kiosk: fault/connectivity leads",
           hsr.get("Charger fault / connectivity risk", 0) >= 3, f"{dict(hsr)}")
 
-    # The supply floor is the single strongest claim the Bhiwandi card makes.
-    floor = []
-    for c in scored:
-        d = detail_of(str(c["charger_uid"])) or {}
-        if (d.get("dimension_scores") or {}).get("supply", 100) <= 10.0:
-            floor.append(str(c["charger_uid"]))
-    sb_floor = []
-    for c in sb:
-        if c.get("risk_score") is None:
-            continue
-        d = detail_of(str(c["charger_uid"])) or {}
-        if (d.get("dimension_scores") or {}).get("supply", 100) <= 10.0:
-            sb_floor.append(str(c["charger_uid"]))
-    check("the 8 units at the supply floor are exactly the Bhiwandi site",
-          sorted(floor) == [f"CHG-BHI-{i:02d}" for i in range(1, 9)] and not sb_floor,
-          f"standalone {len(floor)}, station-bound {len(sb_floor)}")
+    # The supply floor is the single strongest claim the Bhiwandi card makes:
+    # 8 units at the floor and they are the only 8 in the fleet. Proving the
+    # second half by asking each charger for its dimension_scores is 423
+    # detail calls, which over HTTP ran for ten minutes and was killed. So the
+    # standalone half runs in both modes (40 calls) and the station-bound half
+    # reads charger_health_scores directly, which only the local mode has -
+    # same assertion, one frame already in memory instead of 384 round trips.
+    floor = [str(c["charger_uid"]) for c in scored
+             if ((detail_of(str(c["charger_uid"])) or {}).get("dimension_scores") or {})
+             .get("supply", 100) <= 10.0]
+    check("the 8 standalone units at the supply floor are exactly the Bhiwandi site",
+          sorted(floor) == [f"CHG-BHI-{i:02d}" for i in range(1, 9)],
+          f"{len(floor)}: {sorted(floor)}")
+
+    if not args.base:
+        hc = R._safe_load("charger_health_scores")
+        key = "asset_id" if "asset_id" in hc.columns else "charger_uid"
+        at_floor = sorted(hc.loc[hc["supply_score"] <= 10.0, key].astype(str))
+        bound = [u for u in at_floor if not u.startswith("CHG-")]
+        check("no station-bound charger is at the supply floor",
+              not bound, f"{len(at_floor)} at the floor fleet-wide, "
+              f"{len(at_floor) - len(bound)} standalone")
 
     # ---------- 5. the signal says what it measures ----------
     sig = [s for s in (detail_of("CHG-BHI-02") or {}).get("detected_signals", [])
